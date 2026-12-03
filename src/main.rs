@@ -1,6 +1,9 @@
 //! MG Enterprise / Clarix — digital signage management desktop app.
 //! Fully native Rust GUI built on egui (eframe). Tauri has been removed.
 
+// No console window beside the app on Windows; messages go to the log file.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod auth_config;
 mod backend;
@@ -11,8 +14,10 @@ mod lan;
 mod models;
 mod scheduler;
 mod state;
+mod support;
 pub mod theme;
 mod ui;
+mod voice;
 
 use std::sync::Arc;
 
@@ -25,12 +30,8 @@ fn main() {
     // Optional .env next to the executable / repository root.
     let _ = dotenvy::dotenv();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,clarix=debug")),
-        )
-        .init();
+    let config_dir = state::resolve_app_data_dir();
+    support::init_logging(&config_dir);
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -39,7 +40,6 @@ fn main() {
             .expect("Failed to build the async runtime"),
     );
 
-    let config_dir = state::resolve_app_data_dir();
     if let Err(error) = std::fs::create_dir_all(&config_dir) {
         tracing::error!(
             "Could not create app data dir {}: {error}",
@@ -51,7 +51,13 @@ fn main() {
     let pool = match db::init_db(&config_dir.to_string_lossy()) {
         Ok(pool) => pool,
         Err(error) => {
-            eprintln!("Failed to initialize the database: {error}");
+            tracing::error!("Failed to initialize the database: {error}");
+            // Without a console this is the only way to say why it will not start.
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Clarix could not start")
+                .set_description(format!("Failed to open the database: {error}"))
+                .show();
             std::process::exit(1);
         }
     };
@@ -88,7 +94,7 @@ fn main() {
         }),
     );
     if let Err(error) = result {
-        eprintln!("Application error: {error}");
+        tracing::error!("Application error: {error}");
         std::process::exit(1);
     }
 }

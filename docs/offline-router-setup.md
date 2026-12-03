@@ -1,5 +1,7 @@
 # Clarix Offline Router Setup and Diagnostics
 
+> **`/player` in the native app is a truck gate board only.** It pairs with a code, then shows truck queues and calls for its screen. The signage playback, playlists and offline behaviour described here for `/player` belonged to the earlier Tauri build and are not available in a browser; use a packaged player for content.
+
 This guide explains how to run Clarix on a private local network with no internet connection. It applies to any standard Wi-Fi router. TP-Link Archer C20 / AC750 menu names are included as examples because many sites use that model.
 
 Clarix default controller port: `7420`

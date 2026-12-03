@@ -2,7 +2,7 @@
 //! (`src/lib/signage-schedule.ts`): playlist item display schedules and
 //! screen operating hours.
 
-use chrono::{Datelike, Local, NaiveTime, Timelike};
+use chrono::{Datelike, Local, Timelike};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -418,7 +418,3 @@ fn weekday_index_full(monday_first: usize) -> usize {
     monday_first.min(6)
 }
 
-/// Current wall-clock NaiveTime (local).
-pub fn now_time() -> NaiveTime {
-    Local::now().time()
-}

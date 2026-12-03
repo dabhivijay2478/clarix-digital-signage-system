@@ -27,20 +27,44 @@ pub fn grid(width: f32, min_card: f32, max_columns: usize, gap: f32) -> (usize, 
     )
 }
 
-/// Use for dialogs so OS scaling and small windows cannot strand their contents.
+/// Every dialog: centred in the window (slightly above the middle, like a
+/// macOS sheet), drawn above a dimmed backdrop, and constrained so OS scaling
+/// and small windows cannot strand its contents.
+/// Callers only build a dialog while it is open, so painting the backdrop here
+/// is safe.
 pub fn dialog<'a>(
     ui: &egui::Ui,
     title: impl Into<egui::WidgetText>,
     width: f32,
 ) -> egui::Window<'a> {
-    let bounds = ui.ctx().content_rect().shrink(16.0);
+    let screen = ui.ctx().content_rect();
+    let bounds = screen.shrink(16.0);
+    let dim = if ui.visuals().dark_mode { 0.35 } else { 0.18 };
+    ui.ctx()
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("dialog-backdrop"),
+        ))
+        .rect_filled(screen, 0.0, crate::theme::with_alpha(egui::Color32::BLACK, dim));
     egui::Window::new(title)
+        .order(egui::Order::Foreground)
+        .anchor(
+            egui::Align2::CENTER_CENTER,
+            egui::vec2(0.0, -(screen.height() * 0.04).min(40.0)),
+        )
         .constrain_to(bounds)
         .default_width(width.min(bounds.width() - 32.0))
         .max_width((bounds.width() - 32.0).max(200.0))
         .max_height((bounds.height() - 64.0).max(160.0))
         .vscroll(true)
         .collapsible(false)
+}
+
+/// Two-column form row: right-aligned label, then the control.
+pub fn form_label(ui: &mut egui::Ui, text: &str) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(egui::RichText::new(text).color(crate::theme::tokens(ui).muted));
+    });
 }
 
 #[cfg(test)]

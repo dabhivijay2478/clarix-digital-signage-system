@@ -4,6 +4,8 @@ This directory is a standalone Samsung TV Web Application project. It is a local
 
 ## Runtime behavior
 
+> **`/player` in the native app is a truck gate board only.** It pairs with a code, then shows truck queues and calls for its screen. The signage playback, playlists and offline behaviour described here for `/player` belonged to the earlier Tauri build and are not available in a browser; use a packaged player for content.
+
 - Uses the controller IP entered on the TV/emulator and saves it locally.
 - Probes `http://<controller>:7420/v1/health` on startup.
 - Shows the branded offline screen and retries every 5 seconds while unavailable.

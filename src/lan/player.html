@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clarix gate board</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0d12; color: #fff; font-family: Arial, sans-serif; }
+  #notice { position: fixed; left: 0; right: 0; bottom: 0; padding: 1vh 2vw; background: #7a4b00; font-size: 2.2vh; display: none; }
+  #pairing { display: none; text-align: center; padding-top: 18vh; font-size: 3.5vh; }
+  #code { font-size: 14vh; letter-spacing: 1vw; font-weight: bold; margin: 3vh 0; }
+  #board { display: none; height: 100%; padding: 2vh 1vw; box-sizing: border-box; }
+  .gate { float: left; box-sizing: border-box; height: 100%; padding: 2vh 1.5vw; overflow: hidden; border: 1px solid #2a2f3a; }
+  .title { color: #5aa2ff; font-size: 4vh; font-weight: bold; }
+  .label { color: #9aa3b2; font-size: 2.4vh; margin-top: 3vh; text-transform: uppercase; }
+  .loading { color: #4ade80; font-size: 7vh; font-weight: bold; }
+  .waiting { font-size: 4vh; margin-top: 1vh; }
+  .free { font-size: 6vh; margin-top: 3vh; }
+  #call { display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: #0f5132; text-align: center; padding-top: 25vh; }
+  #callNumber { font-size: 16vh; font-weight: bold; }
+  #callGate { font-size: 8vh; }
+</style>
+</head>
+<body>
+<div id="pairing">
+  <div>Approve this screen on the main PC (Settings, pairing requests)</div>
+  <div id="code">......</div>
+  <div>Choose the screen it should be.</div>
+</div>
+<div id="board"></div>
+<div id="call"><div id="callNumber"></div><div id="callGate"></div></div>
+<div id="notice"></div>
+
+<script>
+/* Written in older JavaScript so that TV browsers can run it. */
+(function () {
+  "use strict";
+  var base = window.__CLARIX_CONTROLLER_ORIGIN__ || "";
+  var memory = {};
+  var statuses = null; /* truck id -> loading, from the previous poll */
+  var screenGates = [];
+  var calls = [];
+  var calling = false;
+
+  function load(key) {
+    try { return localStorage.getItem("clarix_board_" + key) || memory[key] || ""; }
+    catch (error) { return memory[key] || ""; }
+  }
+  function store(key, value) {
+    memory[key] = value;
+    try { localStorage.setItem("clarix_board_" + key, value); } catch (error) { /* TV without storage */ }
+  }
+  function byId(id) { return document.getElementById(id); }
+  function notice(text) {
+    byId("notice").textContent = text;
+    byId("notice").style.display = text ? "block" : "none";
+  }
+
+  function request(method, path, body, done) {
+    var xhr = new XMLHttpRequest();
+    xhr.open(method, base + path, true);
+    xhr.timeout = 8000;
+    if (load("token")) xhr.setRequestHeader("Authorization", "Bearer " + load("token"));
+    if (body) xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.onload = function () {
+      var value = null;
+      try { value = JSON.parse(xhr.responseText); } catch (error) { value = null; }
+      done(xhr.status, value);
+    };
+    xhr.onerror = xhr.ontimeout = function () { done(0, null); };
+    xhr.send(body ? JSON.stringify(body) : null);
+  }
+
+  function deviceId() {
+    if (!load("device")) {
+      store("device", "browser-" + new Date().getTime().toString(36) + "-" + Math.random().toString(36).slice(2, 10));
+    }
+    return load("device");
+  }
+
+  function pair() {
+    byId("board").style.display = "none";
+    byId("call").style.display = "none";
+    byId("pairing").style.display = "block";
+    if (load("request")) {
+      request("GET", "/v1/pairing/requests/" + encodeURIComponent(load("request")), null, function (status, value) {
+        var expired = status === 200 && value.status === "pending" && new Date(value.expires_at).getTime() < new Date().getTime();
+        if (status === 200 && value.status === "approved" && value.token) {
+          store("token", value.token);
+          store("screen", value.screen_id || "");
+          store("request", "");
+          statuses = null;
+          slowChores(); /* learn this screen's gates now */
+          return next(500);
+        }
+        if (status === 404 || (status === 200 && value.status !== "pending") || expired) store("request", "");
+        else if (status === 200) { byId("code").textContent = value.code; notice(""); }
+        else notice("No connection to the main PC");
+        next(3000);
+      });
+      return;
+    }
+    request("POST", "/v1/pairing/requests",
+      { device_id: deviceId(), device_name: "Browser gate board", player_kind: "browser", screen_id: null },
+      function (status, value) {
+        if (status === 201) {
+          store("request", value.id);
+          byId("code").textContent = value.code;
+          notice("");
+        } else notice("No connection to the main PC");
+        next(3000);
+      });
+  }
+
+  function element(className, text) {
+    var node = document.createElement("div");
+    node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  /* Gates assigned to this screen; every configured gate if none are. */
+  function gatesToShow(state) {
+    var screen = load("screen");
+    var assigned = [];
+    var assignments = state.gates.assignments || {};
+    Object.keys(assignments).forEach(function (gate) {
+      if (assignments[gate].indexOf(screen) !== -1) assigned.push(gate.toLowerCase());
+    });
+    if (!assigned.length) assigned = screenGates;
+    if (!assigned.length) assigned = (state.gates.gates || []).map(function (g) { return g.number.toLowerCase(); });
+    if (!assigned.length) {
+      state.trucks.forEach(function (truck) {
+        var gate = (truck.gate_no || "").toLowerCase();
+        if (gate && !truck.is_out && assigned.indexOf(gate) === -1) assigned.push(gate);
+      });
+    }
+    return assigned.sort();
+  }
+
+  function render(state) {
+    var gates = gatesToShow(state);
+    var board = byId("board");
+    board.innerHTML = "";
+    byId("pairing").style.display = "none";
+    board.style.display = "block";
+    if (!gates.length) board.appendChild(element("free", "No trucks in the queue"));
+    gates.forEach(function (gate) {
+      var column = element("gate");
+      column.style.width = (100 / Math.min(gates.length, 4)) + "%";
+      if (gates.length > 4) column.style.height = "50%";
+      column.appendChild(element("title", "GATE " + gate.toUpperCase()));
+      var queue = state.trucks.filter(function (t) { return !t.is_out && (t.gate_no || "").toLowerCase() === gate; });
+      var loading = queue.filter(function (t) { return t.is_loading; });
+      var waiting = queue.filter(function (t) { return !t.is_loading; });
+      if (!queue.length) column.appendChild(element("free", "Gate available"));
+      if (loading.length) column.appendChild(element("label", "Loading"));
+      loading.forEach(function (t) { column.appendChild(element("loading", t.registration_number)); });
+      if (waiting.length) column.appendChild(element("label", "Waiting (" + waiting.length + ")"));
+      waiting.slice(0, 5).forEach(function (t) { column.appendChild(element("waiting", t.registration_number)); });
+      board.appendChild(column);
+    });
+
+    var now = {};
+    state.trucks.forEach(function (t) {
+      var isLoading = t.is_loading && !t.is_out;
+      now[t.id] = isLoading;
+      /* Not on first load: only trucks that start loading while we watch. */
+      if (statuses && isLoading && !statuses[t.id] && gates.indexOf((t.gate_no || "").toLowerCase()) !== -1) {
+        calls.push(t);
+      }
+    });
+    statuses = now;
+    showCall();
+  }
+
+  function showCall() {
+    if (calling || !calls.length) return;
+    var truck = calls.shift();
+    calling = true;
+    byId("callNumber").textContent = truck.registration_number;
+    byId("callGate").textContent = "Come to gate " + (truck.gate_no || "").toUpperCase();
+    byId("call").style.display = "block";
+    setTimeout(function () {
+      byId("call").style.display = "none";
+      calling = false;
+      showCall();
+    }, 12000);
+  }
+
+  function unpaired() {
+    store("token", "");
+    store("screen", "");
+    screenGates = [];
+  }
+
+  function poll() {
+    request("GET", "/v1/trucks/state", null, function (status, value) {
+      if (status === 401) { unpaired(); return next(100); }
+      if (status === 200 && value) { notice(""); render(value); }
+      else notice("No connection to the main PC. The board may be out of date.");
+      next(2000);
+    });
+  }
+
+  function slowChores() {
+    if (!load("token")) return;
+    /* Shows this screen as online on the main PC. */
+    request("POST", "/v1/players/heartbeat",
+      { device_id: deviceId(), device_name: "Browser gate board", player_kind: "browser", current_revision: 0 },
+      function () {});
+    request("GET", "/api/screens", null, function (status, screens) {
+      if (status !== 200 || !screens) return;
+      screens.forEach(function (screen) {
+        if (screen.id !== load("screen")) return;
+        screenGates = (screen.gate || "").toLowerCase().split(",").map(function (g) { return g.trim(); })
+          .filter(function (g) { return g; });
+      });
+    });
+  }
+
+  function next(delay) {
+    setTimeout(function () { if (load("token")) poll(); else pair(); }, delay);
+  }
+
+  slowChores();
+  setInterval(slowChores, 20000);
+  next(0);
+}());
+</script>
+</body>
+</html>

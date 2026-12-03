@@ -14,6 +14,7 @@ pub mod schedule;
 pub mod screens;
 pub mod settings;
 pub mod team;
+pub mod truck_report;
 pub mod trucks;
 pub mod widgets;
 

@@ -2,8 +2,9 @@ use std::{collections::HashMap, convert::Infallible, path::{Path as FsPath, Path
 
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{Response, sse::{Event, KeepAlive, Sse}},
     routing::{get, post},
     Json, Router,
@@ -16,6 +17,7 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::CorsLayer;
 
+use super::truck_feed::{self, TruckState};
 use crate::{
     db::{self, DbPool},
     models::{
@@ -41,12 +43,13 @@ pub struct SyncEventBus(pub broadcast::Sender<i64>);
 pub struct TruckAlertBus(pub broadcast::Sender<TruckScreenAlert>);
 
 #[derive(Clone)]
-struct AppState {
-    pool: DbPool,
-    media_dir: PathBuf,
-    identity: DeviceIdentity,
-    events: SyncEventBus,
-    truck_alerts: TruckAlertBus,
+pub(super) struct AppState {
+    pub(super) pool: DbPool,
+    pub(super) config_dir: PathBuf,
+    pub(super) media_dir: PathBuf,
+    pub(super) identity: DeviceIdentity,
+    pub(super) events: SyncEventBus,
+    pub(super) truck_alerts: TruckAlertBus,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -95,39 +98,12 @@ pub async fn start_controller_server(
         );
     }
 
-    let media_dir = PathBuf::from(app_data_dir).join("media");
+    let config_dir = PathBuf::from(app_data_dir);
+    let media_dir = config_dir.join("media");
     tokio::fs::create_dir_all(&media_dir).await?;
-    let state = AppState { pool, media_dir, identity, events, truck_alerts };
+    let state = AppState { pool, config_dir, media_dir, identity, events, truck_alerts };
 
-    let router = Router::new()
-        .route("/v1/health", get(health))
-        .route("/status", get(health))
-        .route("/v1/pairing/requests", post(create_pairing_request))
-        .route("/v1/pairing/requests/{id}", get(get_pairing_request))
-        .route("/v1/players/heartbeat", post(player_heartbeat))
-        .route("/v1/sync/manifest", get(sync_manifest))
-        .route("/v1/assets/{sha256}", get(asset))
-        .route("/v1/sync/ack", post(sync_ack))
-        .route("/v1/events", get(stream_events))
-        .route("/v1/truck-alerts", get(stream_truck_alerts))
-        .route("/v1/browser/events", get(stream_browser_events))
-        .route("/v1/browser/truck-alerts", get(stream_browser_truck_alerts))
-        .route("/api/screens", get(read_screens))
-        .route("/api/playlists", get(read_playlists))
-        .route("/api/content", get(read_content))
-        .route("/api/schedule", get(read_schedule))
-        .route("/api/marquee", get(read_marquee))
-        .route("/api/trucks", get(read_active_trucks).post(write_active_trucks))
-        .route("/api/trucks/dispatch-summary", get(read_truck_dispatch_summary))
-        .route("/api/production/dashboards", get(read_production_dashboards))
-        .route("/api/production/dashboards/{id}", get(read_production_dashboard))
-        .route("/api/production/datasets/{id}", get(read_production_dataset))
-        .route("/api/info", get(app_info))
-        .route("/media/{filename}", get(legacy_media))
-        .route("/presentation/{filename}", get(presentation_viewer))
-        .route("/api/proxy", get(proxy_url))
-        .layer(CorsLayer::permissive())
-        .with_state(state);
+    let router = build_router(state);
 
     tracing::info!("Clarix controller listening on fixed port {port}");
     tokio::spawn(async move {
@@ -138,8 +114,66 @@ pub async fn start_controller_server(
     Ok(port)
 }
 
-// CORS is permissive for the whole LAN server so packaged devices and
-// companion browsers can fetch controller-hosted API data.
+/// Health, version and pairing are open so that a new device can find the
+/// controller and ask to join. Everything that returns site data needs the
+/// token of an approved device (`Authorization: Bearer` or `?token=`).
+pub(super) fn build_router(state: AppState) -> Router {
+    let site_data = Router::new()
+        .route("/api/screens", get(read_screens))
+        .route("/api/playlists", get(read_playlists))
+        .route("/api/content", get(read_content))
+        .route("/api/schedule", get(read_schedule))
+        .route("/api/marquee", get(read_marquee))
+        .route("/api/trucks", get(read_active_trucks))
+        .route("/api/trucks/dispatch-summary", get(read_truck_dispatch_summary))
+        .route("/api/production/dashboards", get(read_production_dashboards))
+        .route("/api/production/dashboards/{id}", get(read_production_dashboard))
+        .route("/api/production/datasets/{id}", get(read_production_dataset))
+        .route("/media/{filename}", get(legacy_media))
+        .route("/presentation/{filename}", get(presentation_viewer))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_device_token));
+
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/status", get(health))
+        .route("/v1/pairing/requests", post(create_pairing_request))
+        .route("/v1/pairing/requests/{id}", get(get_pairing_request))
+        .route("/v1/players/heartbeat", post(player_heartbeat))
+        .route("/v1/sync/manifest", get(sync_manifest))
+        .route("/v1/assets/{sha256}", get(asset))
+        .route("/v1/sync/ack", post(sync_ack))
+        .route("/v1/events", get(stream_events))
+        .route("/v1/truck-alerts", get(stream_truck_alerts))
+        .route("/v1/trucks/state", get(read_truck_state))
+        .route("/api/info", get(app_info))
+        // The page itself holds no data; it pairs like any other player.
+        .route("/player", get(player_page))
+        .merge(site_data)
+        .layer(CorsLayer::permissive())
+        // Added after the CORS layer, so it does not apply to the phone page.
+        .merge(super::phone::routes())
+        .with_state(state)
+}
+
+async fn require_device_token(
+    State(state): State<AppState>,
+    Query(query): Query<TokenQuery>,
+    request: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, String)> {
+    authenticate(&state.pool, request.headers(), query.token.as_deref())?;
+    Ok(next.run(request).await)
+}
+
+// CORS is permissive so the TV receiver and browsers on the LAN can call the
+// controller; access to data is controlled by the device token, not the origin.
+
+async fn player_page() -> impl axum::response::IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        axum::response::Html(include_str!("player.html")),
+    )
+}
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
@@ -314,18 +348,6 @@ async fn stream_events(
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
-async fn stream_browser_events(
-    State(state): State<AppState>,
-) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
-    let stream = BroadcastStream::new(state.events.0.subscribe()).filter_map(|message| async move {
-        match message {
-            Ok(revision) => Some(Ok(Event::default().event("revision").data(revision.to_string()))),
-            Err(_) => None,
-        }
-    });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-}
-
 async fn stream_truck_alerts(
     State(state): State<AppState>,
     Query(query): Query<TokenQuery>,
@@ -342,21 +364,6 @@ async fn stream_truck_alerts(
         }
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
-}
-
-async fn stream_browser_truck_alerts(
-    State(state): State<AppState>,
-) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
-    let stream = BroadcastStream::new(state.truck_alerts.0.subscribe()).filter_map(|message| async move {
-        match message {
-            Ok(alert) => {
-                let payload = serde_json::to_string(&alert).unwrap_or_else(|_| "{}".to_string());
-                Some(Ok(Event::default().event("truck-alert").data(payload)))
-            }
-            Err(_) => None,
-        }
-    });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
 async fn read_screens(State(state): State<AppState>) -> Result<Json<Vec<Screen>>, (StatusCode, String)> {
@@ -413,16 +420,22 @@ async fn read_active_trucks(State(state): State<AppState>) -> Result<Json<Vec<Ac
     Ok(Json(data))
 }
 
-async fn write_active_trucks(
+/// Queue and gate settings for paired players.
+async fn read_truck_state(
     State(state): State<AppState>,
-    Json(trucks): Json<Vec<ActiveTruck>>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let pool = state.pool.clone();
-    tokio::task::spawn_blocking(move || save_active_truck_snapshot(&pool, trucks))
-        .await
-        .map_err(internal_error)?
-        .map_err(internal_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    headers: HeaderMap,
+) -> Result<Json<TruckState>, (StatusCode, String)> {
+    authenticate(&state.pool, &headers, None)?;
+    let data = tokio::task::spawn_blocking(move || -> Result<TruckState, String> {
+        Ok(TruckState {
+            trucks: crate::backend::trucks::get_active_trucks(&state.pool)?,
+            gates: crate::state::load_gate_store(&state.config_dir),
+        })
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(internal_error)?;
+    Ok(Json(data))
 }
 
 async fn read_truck_dispatch_summary(
@@ -526,11 +539,16 @@ fn media_content_type(path: impl AsRef<FsPath>) -> &'static str {
     }
 }
 
+pub(super) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
 fn authenticate(pool: &DbPool, headers: &HeaderMap, query_token: Option<&str>) -> Result<PairingRequest, (StatusCode, String)> {
-    let header_token = headers.get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    let token = header_token.or(query_token).ok_or((StatusCode::UNAUTHORIZED, "Missing device token".to_string()))?;
+    let token = bearer_token(headers).or(query_token).ok_or((StatusCode::UNAUTHORIZED, "Missing device token".to_string()))?;
     let conn = pool.get().map_err(internal_error)?;
     let mut stmt = conn.prepare(
         "SELECT id, code, device_id, device_name, player_kind, screen_id, status, token, controller_id, created_at, expires_at
@@ -680,7 +698,15 @@ pub fn build_sync_payload(pool: &DbPool, screen_id: Option<&str>) -> anyhow::Res
     Ok(SyncPayload { screen, content_items, playlists, schedule_slots, marquee })
 }
 
-pub async fn run_player_sync_loop(pool: DbPool, app_data_dir: String) {
+pub async fn run_player_sync_loop(pool: DbPool, app_data_dir: String, truck_alerts: TruckAlertBus) {
+    tokio::join!(
+        run_content_sync_loop(pool.clone(), app_data_dir.clone()),
+        truck_feed::run_state_loop(pool.clone(), PathBuf::from(app_data_dir)),
+        truck_feed::run_alert_loop(pool, truck_alerts),
+    );
+}
+
+async fn run_content_sync_loop(pool: DbPool, app_data_dir: String) {
     let client = match reqwest::Client::builder().timeout(Duration::from_secs(30)).build() {
         Ok(client) => client,
         Err(error) => { tracing::error!("Failed to initialize player sync client: {error}"); return; }
@@ -734,6 +760,14 @@ async fn wait_for_revision_event(
     }
 }
 
+async fn fetch_pairing_request(
+    client: &reqwest::Client,
+    base: &str,
+    id: &str,
+) -> anyhow::Result<PairingRequest> {
+    Ok(client.get(format!("{base}/v1/pairing/requests/{id}")).send().await?.error_for_status()?.json().await?)
+}
+
 async fn player_sync_once(
     client: &reqwest::Client,
     pool: &DbPool,
@@ -742,24 +776,29 @@ async fn player_sync_once(
 ) -> anyhow::Result<()> {
     let controller = identity.controller_url.clone().ok_or_else(|| anyhow::anyhow!("Controller address is not configured"))?;
     let base = controller.trim_end_matches('/');
-    if identity.auth_token.is_none() {
-        if let Some(request_id) = identity.pending_pairing_id.clone() {
-            let request: PairingRequest = client.get(format!("{base}/v1/pairing/requests/{request_id}")).send().await?.error_for_status()?.json().await?;
-            if request.status == "approved" {
+    // A pending request wins over a stored token: re-pairing is how a player
+    // moves to a reinstalled or different controller.
+    if let Some(request_id) = identity.pending_pairing_id.clone() {
+        match fetch_pairing_request(client, base, &request_id).await {
+            Ok(request) if request.status == "approved" => {
                 let token = request.token.ok_or_else(|| anyhow::anyhow!("Approved pairing has no token"))?;
                 let screen_id = request.screen_id.ok_or_else(|| anyhow::anyhow!("Approved pairing has no screen"))?;
-                let conn = pool.get()?;
-                conn.execute(
-                    "UPDATE device_settings SET auth_token=?1, controller_id=?2, screen_id=?3, pending_pairing_id=NULL WHERE singleton=1",
+                // Revision numbers belong to one controller, so start again from 0.
+                pool.get()?.execute(
+                    "UPDATE device_settings SET auth_token=?1, controller_id=?2, screen_id=?3,
+                     pending_pairing_id=NULL, current_revision=0 WHERE singleton=1",
                     params![token, request.controller_id, screen_id],
                 )?;
                 identity = db::get_device_identity(pool)?;
-            } else {
-                return Ok(());
             }
-        } else {
-            return Ok(());
+            // Still waiting, or the request is gone: an existing pairing keeps working.
+            Ok(_) => {}
+            Err(error) if identity.auth_token.is_none() => return Err(error),
+            Err(error) => tracing::debug!("Pairing request unavailable: {error}"),
         }
+    }
+    if identity.auth_token.is_none() {
+        return Ok(());
     }
     let token = identity.auth_token.clone().unwrap_or_default();
     let screen_id = identity.screen_id.clone().ok_or_else(|| anyhow::anyhow!("Player is not assigned to a screen"))?;
@@ -868,60 +907,6 @@ pub fn apply_sync_payload(pool: &DbPool, payload: SyncPayload) -> anyhow::Result
     Ok(())
 }
 
-async fn proxy_url(
-    Query(params): Query<HashMap<String, String>>,
-) -> Result<Response, (StatusCode, String)> {
-    let url_str = params.get("url")
-        .ok_or((StatusCode::BAD_REQUEST, "Missing url parameter".to_string()))?;
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let response = client.get(url_str)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        .send()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed to fetch URL: {e}")))?;
-
-    let status = response.status();
-    let content_type = response.headers().get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("text/html")
-        .to_string();
-
-    let body_bytes = response.bytes().await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read response body: {e}")))?;
-
-    if content_type.contains("text/html") {
-        let html = String::from_utf8_lossy(&body_bytes).to_string();
-        let base_tag = format!("<base href=\"{url_str}\">");
-
-        let modified_html = if let Some(pos) = html.find("<head>") {
-            let (head, rest) = html.split_at(pos + 6);
-            format!("{head}{base_tag}{rest}")
-        } else if let Some(pos) = html.find("<HEAD>") {
-            let (head, rest) = html.split_at(pos + 6);
-            format!("{head}{base_tag}{rest}")
-        } else {
-            format!("{base_tag}{html}")
-        };
-
-        Ok(Response::builder()
-            .status(status)
-            .header("content-type", "text/html; charset=utf-8")
-            .body(Body::from(modified_html))
-            .map_err(internal_error)?)
-    } else {
-        Ok(Response::builder()
-            .status(status)
-            .header("content-type", content_type)
-            .body(Body::from(body_bytes))
-            .map_err(internal_error)?)
-    }
-}
-
 fn query_screen(conn: &rusqlite::Connection, id: &str) -> anyhow::Result<Option<Screen>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, location, ip_address, mac_address, resolution_w, resolution_h, brightness, power_on,
@@ -949,7 +934,7 @@ fn query_screen(conn: &rusqlite::Connection, id: &str) -> anyhow::Result<Option<
     }))
 }
 
-fn save_active_truck_snapshot(pool: &DbPool, trucks: Vec<ActiveTruck>) -> anyhow::Result<()> {
+pub(super) fn save_active_truck_snapshot(pool: &DbPool, trucks: Vec<ActiveTruck>) -> anyhow::Result<()> {
     let mut conn = pool.get()?;
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM active_trucks", [])?;
@@ -990,14 +975,14 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
+pub(super) fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
     tracing::error!("Network API error: {error}");
     (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::sha256_bytes;
+    use super::*;
 
     #[test]
     fn produces_stable_sha256_asset_ids() {
@@ -1005,5 +990,226 @@ mod tests {
             sha256_bytes(b"MG Enterprise"),
             "1228a4735276007e6c551888f07cb98135c7cb72fb52cfcefc88febc19b2c87c"
         );
+    }
+
+    #[tokio::test]
+    async fn site_data_needs_an_approved_device_token() {
+        let dir = std::env::temp_dir().join(format!("clarix-auth-{}", uuid::Uuid::new_v4()));
+        let pool = db::init_db(&dir.to_string_lossy()).unwrap();
+        pool.get().unwrap().execute(
+            "INSERT INTO pairing_requests
+             (id, code, device_id, device_name, player_kind, status, token, created_at, expires_at)
+             VALUES ('p1', 'ABC123', 'd1', 'Gate TV', 'packaged', 'approved', 'good-token', '', '')",
+            [],
+        ).unwrap();
+        let state = AppState {
+            identity: db::get_device_identity(&pool).unwrap(),
+            config_dir: dir.clone(),
+            media_dir: dir.join("media"),
+            pool,
+            events: SyncEventBus(broadcast::channel(4).0),
+            truck_alerts: TruckAlertBus(broadcast::channel(4).0),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let status = |path: &str| {
+            let request = client.get(format!("{base}{path}"));
+            async move { request.send().await.unwrap().status().as_u16() }
+        };
+
+        for path in [
+            "/api/screens", "/api/playlists", "/api/content", "/api/schedule", "/api/marquee",
+            "/api/trucks", "/api/trucks/dispatch-summary", "/api/production/dashboards",
+            "/api/production/dashboards/x", "/api/production/datasets/x", "/media/x.png",
+            "/presentation/x.pptx", "/v1/events", "/v1/truck-alerts", "/v1/trucks/state",
+        ] {
+            assert_eq!(status(path).await, 401, "{path} without a token");
+        }
+        assert_eq!(status("/api/trucks?token=wrong").await, 401);
+        assert_eq!(status("/api/trucks?token=good-token").await, 200);
+        // A paired screen may read the queue but never replace it.
+        let write = client.post(format!("{base}/api/trucks?token=good-token")).json(&Vec::<ActiveTruck>::new());
+        assert_eq!(write.send().await.unwrap().status().as_u16(), 405);
+        let bearer = client.get(format!("{base}/api/screens")).bearer_auth("good-token");
+        assert_eq!(bearer.send().await.unwrap().status().as_u16(), 200);
+        assert_eq!(status("/v1/health").await, 200);
+        assert_eq!(status("/player").await, 200);
+        assert_eq!(status("/api/proxy?url=http://example.test").await, 404);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A controller server and a player loop with separate databases, as on two
+    /// machines, talking over a real socket.
+    #[tokio::test]
+    async fn paired_player_receives_queue_gates_and_calls() {
+        let root = std::env::temp_dir().join(format!("clarix-feed-{}", uuid::Uuid::new_v4()));
+        let (controller_dir, player_dir) = (root.join("controller"), root.join("player"));
+        let controller = db::init_db(&controller_dir.to_string_lossy()).unwrap();
+        let player = db::init_db(&player_dir.to_string_lossy()).unwrap();
+
+        controller.get().unwrap().execute_batch(
+            "INSERT INTO screens (id, name, purpose, gate, created_at)
+             VALUES ('s1', 'Gate TV', 'truck_gate', 'd1', '2026-01-01T00:00:00Z');
+             INSERT INTO pairing_requests
+             (id, code, device_id, device_name, player_kind, screen_id, status, token, created_at, expires_at)
+             VALUES ('p1', 'ABC123', 'd1', 'Gate TV', 'packaged', 's1', 'approved', 'good-token', '', '');",
+        ).unwrap();
+        let gate = crate::state::GateConfig { number: "d1".into(), loading_duration_mins: 45, ..Default::default() };
+        crate::state::save_gate_store(
+            &controller_dir,
+            &crate::state::GateStoreData { gates: vec![gate], ..Default::default() },
+        ).unwrap();
+
+        let controller_alerts = TruckAlertBus(broadcast::channel(4).0);
+        let state = AppState {
+            identity: db::get_device_identity(&controller).unwrap(),
+            config_dir: controller_dir.clone(),
+            media_dir: controller_dir.join("media"),
+            pool: controller.clone(),
+            events: SyncEventBus(broadcast::channel(4).0),
+            truck_alerts: controller_alerts.clone(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await });
+        // The controller only accepts heartbeats from the device it approved.
+        controller.get().unwrap().execute(
+            "UPDATE pairing_requests SET device_id=?1 WHERE id='p1'",
+            params![db::get_device_identity(&player).unwrap().device_id],
+        ).unwrap();
+        player.get().unwrap().execute(
+            "UPDATE device_settings SET role='Player', controller_url=?1, auth_token='good-token', screen_id='s1'",
+            params![url],
+        ).unwrap();
+        assert_eq!(db::get_device_identity(&player).unwrap().role, DeviceRole::Player);
+
+        let player_alerts = TruckAlertBus(broadcast::channel(4).0);
+        let mut received = player_alerts.0.subscribe();
+        let sync = tokio::spawn(run_player_sync_loop(
+            player.clone(), player_dir.to_string_lossy().to_string(), player_alerts,
+        ));
+
+        let truck = |id: &str, plate: &str| ActiveTruck {
+            id: id.into(), registration_number: plate.into(), gate_no: Some("d1".into()),
+            is_waiting: true, is_loading: false, is_in: false, is_out: false,
+            waiting_at: Some("2026-01-01T00:00:00Z".into()), loading_at: None, in_at: None, out_at: None,
+            created_at: "2026-01-01T00:00:00Z".into(), loading_duration: None,
+        };
+        let plates = |pool: &DbPool| crate::backend::trucks::get_active_trucks(pool).unwrap()
+            .into_iter().map(|t| t.registration_number).collect::<Vec<_>>();
+        macro_rules! eventually {
+            ($condition:expr) => {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !$condition { tokio::time::sleep(Duration::from_millis(100)).await; }
+                }).await.expect(stringify!($condition))
+            };
+        }
+
+        // The screen itself arrives through the content sync.
+        // Saving a screen in the app raises the revision; this test inserted it.
+        publish_revision(&controller, &SyncEventBus(broadcast::channel(1).0)).unwrap();
+        let screen_arrived = |pool: &DbPool| crate::backend::screens::get_screens(pool).unwrap()
+            .iter().any(|s| s.id == "s1" && s.purpose == "truck_gate" && s.gate.as_deref() == Some("d1"));
+        eventually!(screen_arrived(&player));
+
+        // Add, reorder and clear on the controller all reach the player.
+        save_active_truck_snapshot(&controller, vec![truck("t1", "GJ05AA1111"), truck("t2", "GJ05BB2222")]).unwrap();
+        eventually!(plates(&player) == ["GJ05AA1111", "GJ05BB2222"]);
+        save_active_truck_snapshot(&controller, vec![truck("t2", "GJ05BB2222"), truck("t1", "GJ05AA1111")]).unwrap();
+        eventually!(plates(&player) == ["GJ05BB2222", "GJ05AA1111"]);
+        assert_eq!(crate::state::load_gate_store(&player_dir).gates[0].loading_duration_mins, 45);
+        save_active_truck_snapshot(&controller, vec![]).unwrap();
+        eventually!(plates(&player).is_empty());
+
+        // A call raised on the controller is heard by the player.
+        eventually!(controller_alerts.0.receiver_count() > 0);
+        let alert: TruckScreenAlert = serde_json::from_value(serde_json::json!({
+            "id": "a1", "truck_id": "t1", "truck_number": "GJ05AA1111", "gate": "d1",
+            "status": "loading", "status_label": "Loading", "changed_at": "now", "duration_secs": 30,
+        })).unwrap();
+        controller_alerts.0.send(alert).unwrap();
+        let heard = tokio::time::timeout(Duration::from_secs(10), received.recv()).await.unwrap().unwrap();
+        assert_eq!(heard.truck_number, "GJ05AA1111");
+
+        // The controller going away leaves the last queue on the screen.
+        save_active_truck_snapshot(&controller, vec![truck("t1", "GJ05AA1111")]).unwrap();
+        eventually!(plates(&player) == ["GJ05AA1111"]);
+        server.abort();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(plates(&player), ["GJ05AA1111"]);
+
+        sync.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A player still holding the token and a high revision from a previous
+    /// controller install pairs again with a fresh one.
+    #[tokio::test]
+    async fn pairing_again_replaces_the_old_token_and_revision() {
+        let root = std::env::temp_dir().join(format!("clarix-repair-{}", uuid::Uuid::new_v4()));
+        let (controller_dir, player_dir) = (root.join("controller"), root.join("player"));
+        let controller = db::init_db(&controller_dir.to_string_lossy()).unwrap();
+        let player = db::init_db(&player_dir.to_string_lossy()).unwrap();
+        let device_id = db::get_device_identity(&player).unwrap().device_id;
+        controller.get().unwrap().execute_batch(
+            "INSERT INTO screens (id, name, created_at) VALUES ('new-screen', 'Gate TV', '2026-01-01T00:00:00Z');
+             INSERT INTO content_items (id, name, content_type, created_at)
+             VALUES ('c1', 'Notice', 'Image', '2026-01-01T00:00:00Z');",
+        ).unwrap();
+        controller.get().unwrap().execute(
+            "INSERT INTO pairing_requests
+             (id, code, device_id, device_name, player_kind, screen_id, status, created_at, expires_at)
+             VALUES ('p2', 'ABC123', ?1, 'Gate TV', 'packaged', 'new-screen', 'pending', '', '')",
+            params![device_id],
+        ).unwrap();
+        let state = AppState {
+            identity: db::get_device_identity(&controller).unwrap(),
+            config_dir: controller_dir.clone(),
+            media_dir: controller_dir.join("media"),
+            pool: controller.clone(),
+            events: SyncEventBus(broadcast::channel(4).0),
+            truck_alerts: TruckAlertBus(broadcast::channel(4).0),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await });
+        player.get().unwrap().execute(
+            "UPDATE device_settings SET role='Player', controller_url=?1, auth_token='old-token',
+             screen_id='old-screen', pending_pairing_id='p2', current_revision=999",
+            params![url],
+        ).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let sync = || async {
+            let identity = db::get_device_identity(&player).unwrap();
+            player_sync_once(&client, &player, &player_dir, identity).await
+        };
+
+        // Not approved yet: the old pairing is left alone (and this new
+        // controller does not know its token).
+        assert!(sync().await.is_err());
+        let waiting = db::get_device_identity(&player).unwrap();
+        assert_eq!(waiting.auth_token.as_deref(), Some("old-token"));
+        assert_eq!(waiting.current_revision, 999);
+
+        controller.get().unwrap().execute(
+            "UPDATE pairing_requests SET status='approved', token='new-token' WHERE id='p2'",
+            [],
+        ).unwrap();
+        sync().await.unwrap();
+        let paired = db::get_device_identity(&player).unwrap();
+        assert_eq!(paired.auth_token.as_deref(), Some("new-token"));
+        assert_eq!(paired.screen_id.as_deref(), Some("new-screen"));
+        assert_eq!(paired.pending_pairing_id, None);
+        assert_eq!(paired.current_revision, current_revision(&controller).unwrap());
+        let items: i64 = player.get().unwrap()
+            .query_row("SELECT COUNT(*) FROM content_items WHERE id='c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(items, 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

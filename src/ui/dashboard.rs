@@ -1,12 +1,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::app::Toast;
+use crate::app::{Page, Toast};
 use crate::state::AppCore;
 use crate::theme;
 use crate::ui::widgets;
 
 pub struct DashboardPage {
+    /// Set by quick actions; the app shell switches to this page next frame.
+    pub navigate_to: Option<Page>,
     last_refresh: Instant,
     screens_total: usize,
     screens_online: usize,
@@ -25,6 +27,7 @@ pub struct DashboardPage {
 impl Default for DashboardPage {
     fn default() -> Self {
         Self {
+            navigate_to: None,
             last_refresh: Instant::now() - Duration::from_secs(3600),
             screens_total: 0,
             screens_online: 0,
@@ -52,14 +55,7 @@ impl DashboardPage {
 
         theme::heading(ui, "Overview");
         let port = core.server_port.lock().map(|p| *p).unwrap_or(0);
-        theme::muted(
-            ui,
-            &format!(
-                "Device: {} · role: {} · LAN port {}",
-                self.device_name, self.identity_role, port
-            ),
-        );
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
         let cards: Vec<(&'static str, String, egui::Color32)> = vec![
             (
@@ -98,44 +94,52 @@ impl DashboardPage {
             ),
         ];
 
-        widgets::stat_grid(ui, &cards, 3);
-        ui.add_space(16.0);
-        draw_controller_card(ui, core, self, port);
+        widgets::stat_grid(ui, &cards, 6);
+        ui.add_space(8.0);
 
-        ui.add_space(14.0);
-        widgets::section_header(ui, "Getting started");
-        theme::card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            const STEPS: [&str; 4] = [
-                "Add Screens, upload Content, and build a Playlist.",
-                "Assign the playlist to a screen, or schedule it for a time slot.",
-                "Use Player (sidebar) to preview a screen on this device.",
-                "Pair remote players from their Settings page.",
-            ];
-            for (index, step) in STEPS.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let (chip, _) =
-                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-                    ui.painter().circle_filled(
-                        chip.center(),
-                        11.0,
-                        theme::with_alpha(theme::tokens(ui).primary, 0.18),
-                    );
-                    ui.painter().text(
-                        chip.center(),
-                        egui::Align2::CENTER_CENTER,
-                        (index + 1).to_string(),
-                        egui::FontId::proportional(11.0),
-                        theme::tokens(ui).primary,
-                    );
-                    ui.label(
-                        egui::RichText::new(*step)
-                            .size(13.0)
-                            .color(theme::tokens(ui).text),
-                    );
-                });
-                if index + 1 < STEPS.len() {
-                    ui.add_space(6.0);
+        let wide = ui.available_width() >= 900.0;
+        let gap = ui.spacing().item_spacing.x;
+        let half = ((ui.available_width() - gap) / 2.0).floor();
+        let columns = if wide { 2 } else { 1 };
+        let width = if wide { half } else { ui.available_width() };
+        let _ = columns;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    draw_device(ui, self, port);
+                },
+            );
+            if wide {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        self.draw_next_steps(ui);
+                    },
+                );
+            }
+        });
+        if !wide {
+            self.draw_next_steps(ui);
+        }
+    }
+
+    fn draw_next_steps(&mut self, ui: &mut egui::Ui) {
+        widgets::section_header(ui, "Set up");
+        let steps = [
+            ("Add a screen", "Register a display", Page::Screens),
+            ("Add content", "Images, video, web pages", Page::Content),
+            ("Build a playlist", "Order and schedule items", Page::Playlists),
+            ("Pair a player", "From Settings", Page::Settings),
+        ];
+        widgets::group(ui, |ui| {
+            for (index, (label, detail, page)) in steps.iter().enumerate() {
+                if widgets::row_link(ui, label, detail, index + 1 == steps.len()).clicked() {
+                    self.navigate_to = Some(*page);
                 }
             }
         });
@@ -175,28 +179,13 @@ impl DashboardPage {
     }
 }
 
-fn draw_controller_card(ui: &mut egui::Ui, _core: &Arc<AppCore>, page: &DashboardPage, port: u16) {
-    theme::card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Device status").size(16.0).strong());
-            if port > 0 {
-                theme::badge(ui, "LAN server running", theme::tokens(ui).green);
-            } else {
-                theme::badge(ui, "LAN server inactive", theme::tokens(ui).muted);
-            }
-        });
-        for (key, value) in [
-            ("Device", page.device_name.clone()),
-            ("Role", page.identity_role.clone()),
-            ("Port", port.to_string()),
-            ("Controller", page.controller_url.clone()),
-        ] {
-            ui.horizontal_wrapped(|ui| {
-                theme::muted(ui, key);
-                ui.add(egui::Label::new(value).wrap());
-            });
-        }
-        ui.separator();
-        theme::muted(ui,"Players discover controllers on the local network. Pair and assign devices from Settings.");
+fn draw_device(ui: &mut egui::Ui, page: &DashboardPage, port: u16) {
+    widgets::section_header(ui, "This device");
+    widgets::group(ui, |ui| {
+        let status = if port > 0 { "Running" } else { "Not running" };
+        widgets::row_value(ui, "Device", &page.device_name, false);
+        widgets::row_value(ui, "Role", &page.identity_role, false);
+        widgets::row_value(ui, "LAN server", &format!("{status} · port {port}"), false);
+        widgets::row_value(ui, "Controller", &page.controller_url, true);
     });
 }

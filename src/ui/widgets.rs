@@ -3,21 +3,87 @@
 
 pub use crate::theme;
 
-/// Section heading with spacing.
+/// Section heading: quiet semibold text with space above, like a settings group title.
 pub fn section_header(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        let (bar, _) = ui.allocate_exact_size(egui::vec2(4.0, 18.0), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(bar, 2.0, theme::tokens(ui).primary);
-        ui.label(
-            egui::RichText::new(text)
-                .size(15.0)
-                .strong()
-                .color(theme::tokens(ui).text),
-        );
-    });
+    ui.add_space(10.0);
+    ui.label(
+        egui::RichText::new(text)
+            .size(14.0)
+            .strong()
+            .color(theme::tokens(ui).text),
+    );
     ui.add_space(2.0);
+}
+
+/// Inset grouped list container (rounded surface, hairline border).
+pub fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let t = theme::tokens(ui);
+    egui::Frame::new()
+        .fill(t.card)
+        .stroke(egui::Stroke::new(1.0, t.hairline))
+        .corner_radius(theme::PlatformStyle::current().radius + 2)
+        .inner_margin(egui::Margin::symmetric(14, 2))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui);
+        });
+}
+
+fn row_separator(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(r, 0.0, theme::tokens(ui).hairline);
+}
+
+/// Label on the left, value on the right; a hairline follows unless `last`.
+pub fn row_value(ui: &mut egui::Ui, label: &str, value: &str, last: bool) {
+    let t = theme::tokens(ui);
+    ui.horizontal(|ui| {
+        ui.set_min_height(34.0);
+        ui.label(egui::RichText::new(label).color(t.muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(value)).truncate());
+        });
+    });
+    if !last {
+        row_separator(ui);
+    }
+}
+
+/// Clickable row with a trailing chevron.
+pub fn row_link(ui: &mut egui::Ui, label: &str, detail: &str, last: bool) -> egui::Response {
+    let t = theme::tokens(ui);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect.expand2(egui::vec2(6.0, 0.0)), 6.0, theme::with_alpha(t.muted, 0.10));
+    }
+    ui.painter().text(
+        egui::pos2(rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        t.text,
+    );
+    let c = egui::pos2(rect.right() - 6.0, rect.center().y);
+    let chevron = egui::Stroke::new(1.5, theme::with_alpha(t.muted, 0.8));
+    ui.painter().line_segment([c + egui::vec2(-3.0, -5.0), c + egui::vec2(2.0, 0.0)], chevron);
+    ui.painter().line_segment([c + egui::vec2(2.0, 0.0), c + egui::vec2(-3.0, 5.0)], chevron);
+    if !detail.is_empty() {
+        ui.painter().text(
+            egui::pos2(rect.right() - 20.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            detail,
+            egui::FontId::proportional(12.0),
+            t.muted,
+        );
+    }
+    if !last {
+        row_separator(ui);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Stacked field labels keep forms readable in narrow dialogs.
@@ -56,86 +122,32 @@ pub fn labeled_password(ui: &mut egui::Ui, label: &str, text: &mut String) -> eg
     .inner
 }
 
-pub fn labeled_select<T: Copy + PartialEq>(
-    ui: &mut egui::Ui,
-    label: &str,
-    options: &[(&str, T, String)],
-    selected: &mut T,
-) -> egui::Response {
-    let id_salt = format!("labeled-select-{label}");
-    let response = ui
-        .horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(label)
-                    .size(13.0)
-                    .color(theme::tokens(ui).muted),
-            );
-            egui::ComboBox::from_id_salt(id_salt)
-                .width(220.0)
-                .selected_text(
-                    options
-                        .iter()
-                        .find(|(_, value, _)| *value == *selected)
-                        .map(|(text, _, _)| *text)
-                        .unwrap_or(""),
-                )
-                .show_ui(ui, |ui| {
-                    for (text, value, _) in options {
-                        ui.selectable_value(selected, *value, *text);
-                    }
-                })
-                .response
-        })
-        .inner;
-
-    // Keep any configured display for reference lookups out of the label set:
-    options.iter().for_each(|(_, _, _)| {});
-    response
-}
-
-pub fn toggle(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Response {
-    ui.checkbox(&mut *value, label)
-}
-
-pub fn slider_u32(ui: &mut egui::Ui, label: &str, value: &mut u32, range: std::ops::Range<u32>) {
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(label)
-                .size(13.0)
-                .color(theme::tokens(ui).muted),
-        );
-        let mut proxy = *value as i32;
-        ui.add(egui::Slider::new(
-            &mut proxy,
-            range.start as i32..=range.end as i32,
-        ));
-        if proxy != *value as i32 {
-            *value = proxy as u32;
-        }
-    });
-}
-
+/// Friendly empty placeholder: icon badge, a title and an optional hint.
+/// Text of the form "Title. Hint sentence." is split into both parts.
 pub fn empty_state(ui: &mut egui::Ui, text: &str) {
-    // Bias toward the upper-middle of the remaining space so pages don't end
-    // with a huge empty band under the message.
+    use super::icons::{self, Icon};
+    let (title, hint) = match text.split_once(". ") {
+        Some((a, b)) => (a.trim_end_matches('.'), b),
+        None => (text.trim_end_matches('.'), ""),
+    };
+    let t = theme::tokens(ui);
     let avail_h = ui.available_height();
-    let block = 78.0;
+    let block = 120.0;
     if avail_h > block + 40.0 {
-        ui.add_space(((avail_h - block) * 0.33).min(120.0));
+        ui.add_space(((avail_h - block) * 0.33).min(100.0));
+    } else {
+        ui.add_space(20.0);
     }
     ui.vertical_centered(|ui| {
-        ui.label(
-            egui::RichText::new("· · ·")
-                .size(22.0)
-                .color(theme::with_alpha(theme::tokens(ui).muted, 0.55)),
-        );
+        let (r, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+        icons::paint(ui.painter(), r, Icon::Content, theme::with_alpha(t.muted, 0.55));
         ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(text)
-                .size(14.5)
-                .color(theme::tokens(ui).muted),
-        );
+        ui.label(egui::RichText::new(title).size(15.0).strong().color(t.text));
+        if !hint.is_empty() {
+            ui.add(egui::Label::new(egui::RichText::new(hint).size(12.0).color(t.muted)).wrap());
+        }
     });
+    ui.add_space(12.0);
 }
 
 /// Clip and wrap painter text to a real allocated rectangle.
@@ -157,67 +169,62 @@ pub fn paint_text(
         .galley(rect.min, galley, color);
 }
 
-pub fn stat_card(ui: &mut egui::Ui, width: f32, label: &str, value: &str, accent: egui::Color32) {
-    use super::icons::{self, Icon};
+/// One figure: muted label over a large value. Painted inside a bounded rect.
+fn stat_cell(ui: &mut egui::Ui, rect: egui::Rect, label: &str, value: &str, accent: egui::Color32) {
     let t = theme::tokens(ui);
-    let (r, response) = ui.allocate_exact_size(egui::vec2(width, 112.0), egui::Sense::hover());
-    let p = ui.painter_at(r);
-    p.rect_filled(r, theme::PlatformStyle::current().radius + 2, t.card);
-    p.rect_stroke(
-        r,
-        theme::PlatformStyle::current().radius + 2,
-        egui::Stroke::new(1.0, t.stroke),
-        egui::StrokeKind::Inside,
-    );
-    let chip = egui::Rect::from_min_size(r.min + egui::vec2(14.0, 14.0), egui::vec2(28.0, 28.0));
-    p.rect_filled(chip, 6.0, theme::with_alpha(accent, 0.12));
-    let lower = label.to_lowercase();
-    let icon = if lower.contains("screen") {
-        Icon::Screen
-    } else if lower.contains("truck") || lower.contains("dispatch") {
-        Icon::Truck
-    } else if lower.contains("content") || lower.contains("storage") {
-        Icon::Content
-    } else if lower.contains("play") {
-        Icon::Play
-    } else if lower.contains("slot") {
-        Icon::Calendar
-    } else {
-        Icon::Chart
-    };
-    icons::paint(&p, chip.shrink(5.0), icon, accent);
-    paint_text(
-        &p,
-        egui::Rect::from_min_max(
-            egui::pos2(chip.right() + 10.0, r.top() + 14.0),
-            egui::pos2(r.right() - 14.0, r.top() + 51.0),
-        ),
-        label,
-        12.0,
-        t.muted,
-    );
-    paint_text(
-        &p,
-        egui::Rect::from_min_max(
-            egui::pos2(r.left() + 14.0, r.top() + 62.0),
-            r.max - egui::vec2(12.0, 10.0),
-        ),
-        value,
-        24.0,
-        t.text,
-    );
-    response.on_hover_text(format!("{label}: {value}"));
+    let p = ui.painter_at(rect);
+    let inner = rect.shrink2(egui::vec2(16.0, 12.0));
+    paint_text(&p, inner, label, 12.0, t.muted);
+    let value_rect = egui::Rect::from_min_max(inner.min + egui::vec2(0.0, 22.0), inner.max);
+    let color = if accent == t.muted { t.text } else { t.text };
+    paint_text(&p, value_rect, value, 24.0, color);
+    ui.allocate_rect(rect, egui::Sense::hover())
+        .on_hover_text(format!("{label}: {value}"));
 }
 
+/// Summary figures in one grouped strip separated by hairlines.
 pub fn stat_grid(ui: &mut egui::Ui, items: &[(&str, String, egui::Color32)], max_columns: usize) {
-    let gap = ui.spacing().item_spacing.x;
-    let (columns, width) = super::layout::grid(ui.available_width(), 210.0, max_columns, gap);
-    for row in items.chunks(columns) {
-        ui.horizontal(|ui| {
-            for (label, value, accent) in row {
-                stat_card(ui, width, label, value, *accent);
-            }
-        });
+    let t = theme::tokens(ui);
+    let width = ui.available_width();
+    let columns = if width >= 900.0 {
+        max_columns
+    } else if width >= 560.0 {
+        3.min(max_columns)
+    } else {
+        2.min(max_columns)
+    }
+    .max(1);
+    let rows = items.len().div_ceil(columns);
+    let cell_h = 68.0;
+    let (outer, _) = ui.allocate_exact_size(egui::vec2(width, cell_h * rows as f32), egui::Sense::hover());
+    let radius = theme::PlatformStyle::current().radius + 2;
+    ui.painter().rect_filled(outer, radius, t.card);
+    ui.painter().rect_stroke(
+        outer,
+        radius,
+        egui::Stroke::new(1.0, t.hairline),
+        egui::StrokeKind::Inside,
+    );
+    let cell_w = width / columns as f32;
+    for (i, (label, value, accent)) in items.iter().enumerate() {
+        let (row, col) = (i / columns, i % columns);
+        let rect = egui::Rect::from_min_size(
+            outer.min + egui::vec2(cell_w * col as f32, cell_h * row as f32),
+            egui::vec2(cell_w, cell_h),
+        );
+        if col > 0 {
+            ui.painter().line_segment(
+                [rect.left_top() + egui::vec2(0.0, 12.0), rect.left_bottom() - egui::vec2(0.0, 12.0)],
+                egui::Stroke::new(1.0, t.hairline),
+            );
+        }
+        if row > 0 && col == 0 {
+            ui.painter().line_segment(
+                [rect.left_top(), outer.right_top() + egui::vec2(0.0, cell_h * row as f32)],
+                egui::Stroke::new(1.0, t.hairline),
+            );
+        }
+        stat_cell(ui, rect, label, value, *accent);
     }
 }
 
@@ -225,19 +232,6 @@ pub fn stat_grid(ui: &mut egui::Ui, items: &[(&str, String, egui::Color32)], max
 /// `last_refresh: Instant` field and compare against this helper.
 pub fn should_refresh(last: std::time::Instant, period: std::time::Duration) -> bool {
     last.elapsed() >= period
-}
-
-pub fn format_secs(secs: u64) -> String {
-    if secs >= 3600 {
-        format!(
-            "{:02}:{:02}:{:02}",
-            secs / 3600,
-            (secs % 3600) / 60,
-            secs % 60
-        )
-    } else {
-        format!("{:02}:{:02}", secs / 60, secs % 60)
-    }
 }
 
 pub fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {

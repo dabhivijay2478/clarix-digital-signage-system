@@ -1,3 +1,5 @@
+> **Historical document.** This PRD describes the original SignalOS design on Tauri v2 + Next.js. Clarix is now a pure Rust app (egui + SQLite + axum). Product scope still applies; for the current stack and layout see [README.md](./README.md), [AGENTS.md](./AGENTS.md) and [docs/native-design.md](./docs/native-design.md).
+
 # SignalOS — Product Requirements Document (PRD)
 ### Version 2.0 — Includes Truck Management Module
 **Last Updated:** June 2026

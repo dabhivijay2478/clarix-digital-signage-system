@@ -53,7 +53,7 @@ test("keeps the manifest, CSP, and controller player navigation controlled", () 
   assert.match(main, /trusted\.isAllowed\(target\)/);
   assert.match(main, /openControllerPlayer\(\)/);
   assert.match(main, /loadControllerPlayer\(target\)/);
-  assert.match(main, /\/api\/proxy\?url=/);
+  assert.doesNotMatch(main, /\/api\/proxy/);
   assert.match(main, /__CLARIX_CONTROLLER_ORIGIN__/);
   assert.match(main, /showPlayerFrame\(target, xhr\.responseText\)/);
   assert.doesNotMatch(main, /\?receiver=tizen/);

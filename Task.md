@@ -1,8 +1,10 @@
 - add login for add screens system and Invite Team Member - done
 - lock settings and acess only devs -done
 - default content button  - done
-- live data Production 
-- tp link offline router 
-- cal duration of between loading in and loading out 
-- showing time duration of how many time they are wait 
-- Marquee in bottom with custom
+- live data Production - manual "Refresh from file" per dataset; automatic file watching not implemented
+- tp link offline router - documented in docs/offline-router-setup.md
+- cal duration of between loading in and loading out - done (Trucks page)
+- showing time duration of how many time they are wait - done (Trucks page)
+- Marquee in bottom with custom - done (Marquee page + player ticker)
+- screens: real online status, power/brightness/fullscreen controls - done
+- production: dashboard rename/delete - done

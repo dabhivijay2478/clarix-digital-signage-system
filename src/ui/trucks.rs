@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,8 +10,20 @@ use crate::state::{AppCore, GateConfig};
 use crate::theme;
 use crate::ui::widgets;
 
+use std::path::PathBuf;
+
+use crate::backend::screens::{force_sync_screen_with, get_screens};
+use crate::backend::trucks::{
+    get_active_trucks, lock_queue, long_wait_minutes, long_waiting, save_active_trucks,
+    save_dispatched_truck, save_truck_details, transporters, truck_details, TruckDetails,
+};
+use crate::db::DbPool;
+use crate::lan::server::{SyncEventBus, TruckAlertBus};
+use crate::state::{load_gate_store, DEFAULT_GATE_CAPACITY, MAX_GATE_CAPACITY};
+
 pub const DEFAULT_GATE_LOADING_MINS: u32 = 30;
-pub const GATE_LOADING_CAPACITY: usize = 2;
+const REPORT_TAB: &str = "report";
+const ACTIVITY_TAB: &str = "activity";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TruckField {
@@ -20,7 +33,7 @@ pub enum TruckField {
 }
 
 /// (status key, label) — mirrors `lib/truck-alerts.ts`.
-fn truck_status(truck: &ActiveTruck) -> (&'static str, &'static str) {
+pub(crate) fn truck_status(truck: &ActiveTruck) -> (&'static str, &'static str) {
     if truck.is_out {
         ("out", "Loading Out.")
     } else if truck.is_loading || truck.is_in {
@@ -148,7 +161,7 @@ fn estimated_wait_mins(trucks: &[ActiveTruck], truck_id: &str, gates: &[GateConf
     if index < 0 {
         return 0;
     }
-    let cycles_ahead = index as usize / GATE_LOADING_CAPACITY;
+    let cycles_ahead = index as usize / gate_capacity(gates, &truck.gate_no);
     cycles_ahead as u32 * gate_loading_mins(gates, &truck.gate_no)
 }
 
@@ -217,6 +230,30 @@ const REG_KEYS: [&str; 9] = [
     "number",
 ];
 const GATE_KEYS: [&str; 4] = ["gate_no", "gate", "gate_number", "gateno"];
+const PHONE_KEYS: [&str; 4] = ["driver_phone", "driver_mobile", "phone", "mobile"];
+const TRANSPORTER_KEYS: [&str; 3] = ["transporter", "transporter_name", "transport"];
+const PURPOSE_KEYS: [&str; 1] = ["purpose"];
+
+#[derive(Debug, Clone)]
+struct ImportRow {
+    reg: String,
+    gate: String,
+    details: TruckDetails,
+}
+
+/// `None` for a line without a truck number.
+fn import_row(row: &serde_json::Map<String, serde_json::Value>) -> Option<ImportRow> {
+    let reg = lookup_field(row, &REG_KEYS);
+    (!reg.is_empty()).then(|| ImportRow {
+        reg,
+        gate: lookup_field(row, &GATE_KEYS),
+        details: TruckDetails {
+            driver_phone: lookup_field(row, &PHONE_KEYS),
+            transporter: lookup_field(row, &TRANSPORTER_KEYS),
+            purpose: lookup_field(row, &PURPOSE_KEYS),
+        },
+    })
+}
 
 fn lookup_field(row: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> String {
     for key in keys {
@@ -239,6 +276,195 @@ fn lookup_field(row: &serde_json::Map<String, serde_json::Value>, keys: &[&str])
 }
 
 /// Pending UI events collected during the draw pass, applied after it.
+// ── Queue actions shared with the phone page ───────────────────────────────
+
+pub(crate) struct QueueContext<'a> {
+    pub pool: &'a DbPool,
+    pub events: &'a SyncEventBus,
+    pub alerts: &'a TruckAlertBus,
+    pub config_dir: &'a PathBuf,
+    /// Written into the activity record.
+    pub actor: &'a str,
+}
+
+/// How many trucks may move at once at this gate (2 unless configured).
+fn gate_capacity(gates: &[GateConfig], gate_no: &Option<String>) -> usize {
+    let key = gate_no.clone().unwrap_or_default().to_lowercase();
+    gates
+        .iter()
+        .find(|gate| gate.number.trim().to_lowercase() == key)
+        .map(|gate| gate.capacity)
+        .unwrap_or(DEFAULT_GATE_CAPACITY)
+        .clamp(1, MAX_GATE_CAPACITY) as usize
+}
+
+/// Gate capacity rule: only the trucks at the front of a gate may move on.
+fn near_front(trucks: &[ActiveTruck], truck: &ActiveTruck, gates: &[GateConfig]) -> bool {
+    gate_queue_index(trucks, &truck.id) < gate_capacity(gates, &truck.gate_no) as i32
+}
+
+pub(crate) fn can_load(trucks: &[ActiveTruck], truck: &ActiveTruck, gates: &[GateConfig]) -> bool {
+    !truck.is_out && truck.is_waiting && near_front(trucks, truck, gates)
+}
+
+pub(crate) fn can_dispatch(
+    trucks: &[ActiveTruck],
+    truck: &ActiveTruck,
+    gates: &[GateConfig],
+) -> bool {
+    !truck.is_out && truck.is_loading && near_front(trucks, truck, gates)
+}
+
+/// Ticks or unticks one status on the stored queue. `Ok(None)` means there was
+/// nothing to do: the truck is gone, already out or already in that state.
+pub(crate) fn change_status(
+    ctx: &QueueContext,
+    id: &str,
+    field: TruckField,
+    value: bool,
+) -> Result<Option<ActiveTruck>, String> {
+    let _lock = lock_queue();
+    let mut trucks = get_active_trucks(ctx.pool)?;
+    let Some(index) = trucks.iter().position(|t| t.id == id && !t.is_out) else {
+        return Ok(None);
+    };
+    let before = trucks[index].clone();
+    let mut after = before.clone();
+    apply_status_field(&mut after, field, value, &now_iso());
+    if after.is_waiting == before.is_waiting
+        && after.is_loading == before.is_loading
+        && after.is_in == before.is_in
+        && after.is_out == before.is_out
+    {
+        return Ok(None);
+    }
+    let gates = load_gate_store(ctx.config_dir).gates;
+    let allowed = match field {
+        _ if !value => true,
+        TruckField::Waiting => true,
+        TruckField::Loading => can_load(&trucks, &before, &gates),
+        TruckField::Out => can_dispatch(&trucks, &before, &gates),
+    };
+    if !allowed {
+        return Err("This truck cannot be moved yet".to_string());
+    }
+
+    trucks[index] = after.clone();
+    if value && field == TruckField::Out {
+        save_dispatched_truck(ctx.pool, &after)
+            .map_err(|error| format!("Dispatch record failed: {error}"))?;
+    }
+    save_active_trucks(ctx.pool, trucks.clone(), ctx.actor)?;
+
+    if truck_status(&before).0 != truck_status(&after).0 {
+        publish_status_alert(ctx, &trucks, &after);
+        // Ask every paired player to resync immediately.
+        if let Ok(screens) = get_screens(ctx.pool) {
+            for screen in screens.iter().filter(|s| s.pairing_status == "paired") {
+                let _ = force_sync_screen_with(ctx.pool, ctx.events, &screen.id);
+            }
+        }
+    }
+    Ok(Some(after))
+}
+
+/// Adds a waiting truck at the end of the queue.
+pub(crate) fn add_truck(
+    ctx: &QueueContext,
+    number: &str,
+    gate: &str,
+    details: &TruckDetails,
+    refuse_duplicate: bool,
+) -> Result<ActiveTruck, String> {
+    let details = details.cleaned()?;
+    let plain = |text: &str| {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_uppercase()
+    };
+    let _lock = lock_queue();
+    let mut trucks = get_active_trucks(ctx.pool)?;
+    if refuse_duplicate
+        && trucks
+            .iter()
+            .any(|t| !t.is_out && plain(&t.registration_number) == plain(number))
+    {
+        return Err("This truck is already in the queue".to_string());
+    }
+    let now = now_iso();
+    let truck = ActiveTruck {
+        id: uuid::Uuid::new_v4().to_string(),
+        registration_number: number.trim().to_string(),
+        gate_no: Some(gate.trim().to_lowercase()),
+        is_waiting: true,
+        is_loading: false,
+        is_in: false,
+        is_out: false,
+        waiting_at: Some(now.clone()),
+        loading_at: None,
+        in_at: None,
+        out_at: None,
+        created_at: now,
+        loading_duration: None,
+    };
+    trucks.push(truck.clone());
+    save_active_trucks(ctx.pool, trucks, ctx.actor)?;
+    save_truck_details(ctx.pool, &truck.id, &details, None)?;
+    Ok(truck)
+}
+
+/// Tells gate screens and announcers where this truck now stands.
+fn publish_status_alert(ctx: &QueueContext, trucks: &[ActiveTruck], preview: &ActiveTruck) {
+    let gates = load_gate_store(ctx.config_dir).gates;
+    let gate_val = preview.gate_no.clone().unwrap_or_default().to_lowercase();
+    let gate_trucks: Vec<&ActiveTruck> = trucks
+        .iter()
+        .filter(|t| t.gate_no.clone().unwrap_or_default().to_lowercase() == gate_val)
+        .collect();
+    let active = gate_trucks
+        .iter()
+        .find(|t| (t.is_loading || t.is_in) && !t.is_out)
+        .copied();
+    let next = gate_trucks
+        .iter()
+        .find(|t| t.is_waiting && !t.is_loading && !t.is_in && !t.is_out)
+        .copied();
+    let alert = TruckScreenAlert {
+        id: uuid::Uuid::new_v4().to_string(),
+        truck_id: preview.id.clone(),
+        truck_number: preview.registration_number.clone(),
+        gate: preview.gate_no.clone(),
+        status: truck_status(preview).0.to_string(),
+        status_label: truck_status(preview).1.to_string(),
+        changed_at: now_iso(),
+        duration_secs: 30,
+        active_truck_number: active.map(|t| t.registration_number.clone()),
+        active_truck_status: active.map(|t| truck_status(t).1.to_string()),
+        next_truck_number: next.map(|t| t.registration_number.clone()),
+        next_truck_status: next.map(|t| truck_status(t).1.to_string()),
+        queue_trucks: Some(
+            trucks
+                .iter()
+                .map(|t| serde_json::to_value(t).unwrap_or_default())
+                .collect::<Vec<_>>(),
+        ),
+        queue_gates: Some(
+            gates
+                .iter()
+                .map(|gate| {
+                    serde_json::json!({
+                        "number": gate.number,
+                        "loadingDurationMins": gate.loading_duration_mins,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        ),
+    };
+    // An error only means nothing is listening.
+    let _ = ctx.alerts.0.send(alert);
+}
+
 #[derive(Debug)]
 enum PendingAction {
     Change(String, TruckField, bool),
@@ -250,7 +476,6 @@ enum PendingAction {
 
 struct RowData {
     truck: ActiveTruck,
-    list_index: usize,
     status_label: &'static str,
     can_move_up: bool,
     can_move_down: bool,
@@ -260,6 +485,9 @@ struct RowData {
 }
 
 pub struct TrucksPage {
+    /// E-mail of the signed-in user, written into the activity record.
+    pub actor: String,
+    report: super::truck_report::TruckReportView,
     trucks: Vec<ActiveTruck>,
     summary: Option<TruckDispatchSummary>,
     gates: Vec<GateConfig>,
@@ -269,7 +497,10 @@ pub struct TrucksPage {
     editing: Option<String>,
     f_reg_no: String,
     f_gate_no: String,
-    import_preview: Option<Vec<(String, String)>>,
+    f_details: TruckDetails,
+    transporters: HashMap<String, String>,
+    long_wait_mins: u32,
+    import_preview: Option<Vec<ImportRow>>,
     details: Option<String>,
     last_refresh: Instant,
     loaded_once: bool,
@@ -278,6 +509,8 @@ pub struct TrucksPage {
 impl Default for TrucksPage {
     fn default() -> Self {
         Self {
+            actor: String::new(),
+            report: Default::default(),
             trucks: Vec::new(),
             summary: None,
             gates: Vec::new(),
@@ -287,6 +520,9 @@ impl Default for TrucksPage {
             editing: None,
             f_reg_no: String::new(),
             f_gate_no: String::new(),
+            f_details: Default::default(),
+            transporters: Default::default(),
+            long_wait_mins: 0,
             import_preview: None,
             details: None,
             last_refresh: Instant::now() - Duration::from_secs(3600),
@@ -358,6 +594,32 @@ impl TrucksPage {
             ],
             5,
         );
+        let late = long_waiting(&self.trucks, self.long_wait_mins, Utc::now());
+        if !late.is_empty() {
+            let mut names: Vec<String> = late
+                .iter()
+                .take(5)
+                .map(|(t, mins)| format!("{} ({mins} min)", t.registration_number))
+                .collect();
+            if late.len() > 5 {
+                names.push(format!("and {} more", late.len() - 5));
+            }
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "Waiting over {} min: {}",
+                        self.long_wait_mins,
+                        names.join(", ")
+                    ))
+                    .size(13.0)
+                    .strong()
+                    .color(theme::tokens(ui).amber),
+                )
+                .wrap(),
+            );
+        }
+        let late_ids: HashSet<String> = late.iter().map(|(t, _)| t.id.clone()).collect();
         ui.add_space(16.0);
 
         // ── Gate tabs ───────────────────────────────────────────────────────
@@ -383,8 +645,19 @@ impl TrucksPage {
                 );
             }
             draw_tab(ui, "dispatched", "Dispatched / Out");
+            draw_tab(ui, REPORT_TAB, "Report");
+            draw_tab(ui, ACTIVITY_TAB, "Activity");
         });
         ui.add_space(4.0);
+
+        if self.gate_tab == REPORT_TAB {
+            self.report.show_report(ui, core, toasts);
+            return;
+        }
+        if self.gate_tab == ACTIVITY_TAB {
+            self.report.show_activity(ui, core);
+            return;
+        }
 
         // ── Action bar ──────────────────────────────────────────────────────
         ui.horizontal_wrapped(|ui| {
@@ -394,8 +667,9 @@ impl TrucksPage {
             );
             theme::muted(ui, &format!("{} shown", self.filtered().len()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::primary_button(ui, "+ Add Truck").clicked() {
+                if theme::primary_button(ui, "Add truck").clicked() {
                     self.f_reg_no.clear();
+                    self.f_details = Default::default();
                     self.f_gate_no = self
                         .gates
                         .first()
@@ -403,7 +677,7 @@ impl TrucksPage {
                         .unwrap_or_default();
                     self.show_add = true;
                 }
-                if ui.button(" Import CSV / Excel").clicked() {
+                if ui.button("Import CSV or Excel").clicked() {
                     self.start_import(toasts);
                 }
             });
@@ -418,12 +692,16 @@ impl TrucksPage {
                 "No trucks yet. Add a truck manually or import a CSV/Excel list.",
             );
         } else {
+            widgets::group(ui, |ui| {
             egui::ScrollArea::horizontal()
-                .auto_shrink(false)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    ui.add_space(6.0);
                     egui::Grid::new("trucks-grid")
                         .num_columns(10)
                         .striped(true)
+                        .spacing([18.0, 4.0])
+                        .min_row_height(36.0)
                         .show(ui, |ui| {
                             for column_label in [
                                 "#",
@@ -439,8 +717,7 @@ impl TrucksPage {
                             ] {
                                 ui.label(
                                     egui::RichText::new(column_label)
-                                        .size(11.5)
-                                        .strong()
+                                        .size(11.0)
                                         .color(theme::tokens(ui).muted),
                                 );
                             }
@@ -455,11 +732,14 @@ impl TrucksPage {
                                 );
 
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(truck.registration_number.clone())
-                                            .size(13.5)
-                                            .strong()
-                                            .color(theme::tokens(ui).text),
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(truck.registration_number.clone())
+                                                .size(13.0)
+                                                .color(theme::tokens(ui).text),
+                                        )
+                                        .extend(),
                                     );
                                     let sub = if truck.is_out {
                                         egui::RichText::new(format!(
@@ -481,9 +761,13 @@ impl TrucksPage {
                                             format_since(truck.waiting_at.as_deref())
                                         ))
                                         .size(10.5)
-                                        .color(theme::tokens(ui).muted)
+                                        .color(if late_ids.contains(&truck.id) {
+                                            theme::tokens(ui).amber
+                                        } else {
+                                            theme::tokens(ui).muted
+                                        })
                                     };
-                                    ui.label(sub);
+                                    ui.add(egui::Label::new(sub).extend());
                                 });
 
                                 let (status_key, _status_label) = truck_status(truck);
@@ -493,29 +777,34 @@ impl TrucksPage {
                                     "waiting" => theme::tokens(ui).amber,
                                     _ => theme::tokens(ui).muted,
                                 };
-                                theme::badge(ui, row.status_label, color);
+                                theme::status_dot(ui, color, row.status_label);
 
                                 if row.status_label == "Waiting" {
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
                                         if ui
-                                            .add_enabled(
-                                                row.can_move_up,
-                                                egui::Button::new(
-                                                    egui::RichText::new("▲").size(11.0),
-                                                ),
-                                            )
+                                            .add_enabled_ui(row.can_move_up, |ui| {
+                                                super::icons::button(
+                                                    ui,
+                                                    super::icons::Icon::ArrowUp,
+                                                    "Move up in queue",
+                                                )
+                                            })
+                                            .inner
                                             .clicked()
                                         {
                                             actions
                                                 .push(PendingAction::Move(truck.id.clone(), true));
                                         }
                                         if ui
-                                            .add_enabled(
-                                                row.can_move_down,
-                                                egui::Button::new(
-                                                    egui::RichText::new("▼").size(11.0),
-                                                ),
-                                            )
+                                            .add_enabled_ui(row.can_move_down, |ui| {
+                                                super::icons::button(
+                                                    ui,
+                                                    super::icons::Icon::ArrowDown,
+                                                    "Move down in queue",
+                                                )
+                                            })
+                                            .inner
                                             .clicked()
                                         {
                                             actions
@@ -532,10 +821,13 @@ impl TrucksPage {
 
                                 ui.label(
                                     egui::RichText::new(
-                                        truck.gate_no.clone().unwrap_or_else(|| "—".to_string()),
+                                        truck
+                                            .gate_no
+                                            .clone()
+                                            .map(|gate| gate.to_uppercase())
+                                            .unwrap_or_else(|| "—".to_string()),
                                     )
-                                    .size(12.0)
-                                    .strong()
+                                    .size(12.5)
                                     .color(theme::tokens(ui).text),
                                 );
                                 ui.label(
@@ -594,6 +886,7 @@ impl TrucksPage {
                                 }
 
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
                                     if super::icons::button(
                                         ui,
                                         super::icons::Icon::Eye,
@@ -627,7 +920,9 @@ impl TrucksPage {
                                 ui.end_row();
                             }
                         });
+                    ui.add_space(6.0);
                 });
+            });
         }
 
         // ── Windows & applied actions ───────────────────────────────────────
@@ -644,6 +939,10 @@ impl TrucksPage {
                         self.f_reg_no = truck.registration_number.clone();
                         self.f_gate_no = truck.gate_no.clone().unwrap_or_default();
                     }
+                    self.f_details = truck_details(&core.pool, &id).unwrap_or_else(|error| {
+                        tracing::error!("Failed to read truck details: {error}");
+                        Default::default()
+                    });
                     self.editing = Some(id);
                 }
             }
@@ -656,7 +955,7 @@ impl TrucksPage {
             self.draw_edit_window(ui, core, toasts);
         }
         if self.details.is_some() {
-            self.draw_details_window(ui, toasts);
+            self.draw_details_window(ui, core, toasts);
         }
         if self.import_preview.is_some() {
             self.draw_import_window(ui, core, toasts);
@@ -676,6 +975,10 @@ impl TrucksPage {
                         .unwrap_or_default()
                         .to_lowercase()
                         .contains(&search)
+                    && !self
+                        .transporters
+                        .get(&truck.id)
+                        .is_some_and(|name| name.to_lowercase().contains(&search))
                 {
                     return false;
                 }
@@ -702,17 +1005,14 @@ impl TrucksPage {
                     .unwrap_or(0);
                 let can_move_up = self.trucks[..list_index].iter().any(|t| t.is_waiting);
                 let can_move_down = self.trucks[list_index + 1..].iter().any(|t| t.is_waiting);
-                let queue_rank = gate_queue_index(&self.trucks, &truck.id);
-                let can_advance = queue_rank <= 1;
                 let (_, label) = truck_status(truck);
                 RowData {
                     truck: truck.clone(),
-                    list_index,
                     status_label: label,
                     can_move_up,
                     can_move_down,
-                    can_loading: !truck.is_out && truck.is_waiting && can_advance,
-                    can_out: !truck.is_out && truck.is_loading && can_advance,
+                    can_loading: can_load(&self.trucks, truck, &self.gates),
+                    can_out: can_dispatch(&self.trucks, truck, &self.gates),
                     wait_label: format_queue_duration(if !truck.is_out {
                         estimated_wait_mins(&self.trucks, &truck.id, &self.gates)
                     } else {
@@ -725,12 +1025,56 @@ impl TrucksPage {
 
     // ── Mutations ───────────────────────────────────────────────────────────
 
+    fn store_details(
+        &mut self,
+        core: &Arc<AppCore>,
+        toasts: &mut Vec<Toast>,
+        id: &str,
+        edited_by: Option<&str>,
+    ) {
+        if let Err(error) = save_truck_details(&core.pool, id, &self.f_details, edited_by) {
+            toasts.push(Toast::new(
+                ToastKind::Error,
+                format!("Entry details not saved: {error}"),
+            ));
+        }
+        self.transporters = transporters(&core.pool).unwrap_or_default();
+    }
+
     fn persist(&mut self, core: &Arc<AppCore>) {
         let snapshot = self.trucks.clone();
-        if let Err(error) = crate::backend::trucks::save_active_trucks(core, snapshot) {
-            eprintln!("Failed to save active trucks: {error}");
+        if let Err(error) = save_active_trucks(&core.pool, snapshot, &self.actor) {
+            tracing::error!("Failed to save active trucks: {error}");
         }
         self.reload_after(core);
+    }
+
+    /// Re-reads the queue before changing it, because a phone may have changed it
+    /// since the last refresh. Call while holding `lock_queue`.
+    fn reload_queue(&mut self, core: &Arc<AppCore>, toasts: &mut Vec<Toast>) -> bool {
+        match get_active_trucks(&core.pool) {
+            Ok(trucks) => {
+                self.trucks = trucks;
+                true
+            }
+            Err(error) => {
+                toasts.push(Toast::new(
+                    ToastKind::Error,
+                    format!("Could not read the queue: {error}"),
+                ));
+                false
+            }
+        }
+    }
+
+    fn queue_context<'a>(&'a self, core: &'a AppCore) -> QueueContext<'a> {
+        QueueContext {
+            pool: &core.pool,
+            events: &core.events,
+            alerts: &core.truck_alerts,
+            config_dir: &core.config_dir,
+            actor: &self.actor,
+        }
     }
 
     fn reload_after(&mut self, core: &Arc<AppCore>) {
@@ -747,106 +1091,52 @@ impl TrucksPage {
         field: TruckField,
         value: bool,
     ) {
-        let Some((truck_index, truck)) = self.trucks.iter().enumerate().find(|(_, t)| t.id == id)
-        else {
-            return;
-        };
-        let truck = truck.clone();
-        let before_status = truck_status(&truck).0;
-        let mut preview = truck;
-        apply_status_field(&mut preview, field, value, &now_iso());
-        let after_status = truck_status(&preview).0;
-        if preview.is_waiting == self.trucks[truck_index].is_waiting
-            && preview.is_loading == self.trucks[truck_index].is_loading
-            && preview.is_in == self.trucks[truck_index].is_in
-            && preview.is_out == self.trucks[truck_index].is_out
-        {
-            return; // nothing changed
-        }
-
-        self.trucks[truck_index] = preview.clone();
-        if value && field == TruckField::Out {
-            let dispatched = preview.clone();
-            if let Err(error) = crate::backend::trucks::save_dispatched_truck(core, dispatched) {
+        match change_status(&self.queue_context(core), id, field, value) {
+            Ok(Some(truck)) if value && field == TruckField::Out => {
                 toasts.push(Toast::new(
-                    ToastKind::Error,
-                    format!("Dispatch record failed: {error}"),
+                    ToastKind::Success,
+                    format!(
+                        "Truck \"{}\" dispatched and saved to database",
+                        truck.registration_number
+                    ),
                 ));
             }
+            Ok(_) => {}
+            Err(error) => toasts.push(Toast::new(ToastKind::Error, error)),
         }
-        self.persist(core);
+        self.refresh(core);
+    }
 
-        if before_status == after_status {
+    fn call_again(&mut self, core: &Arc<AppCore>, toasts: &mut Vec<Toast>, id: &str) {
+        if !self.reload_queue(core, toasts) {
             return;
         }
-
-        // Publish a screen alert with queue context (old behaviour).
-        let queue_snapshot = self.trucks.clone();
-        let gate_val = preview.gate_no.clone().unwrap_or_default().to_lowercase();
-        let gate_trucks: Vec<&ActiveTruck> = queue_snapshot
-            .iter()
-            .filter(|t| t.gate_no.clone().unwrap_or_default().to_lowercase() == gate_val)
-            .collect();
-        let active = gate_trucks
-            .iter()
-            .find(|t| (t.is_loading || t.is_in) && !t.is_out)
-            .copied();
-        let next = gate_trucks
-            .iter()
-            .find(|t| t.is_waiting && !t.is_loading && !t.is_in && !t.is_out)
-            .copied();
-        let alert = TruckScreenAlert {
-            id: uuid::Uuid::new_v4().to_string(),
-            truck_id: preview.id.clone(),
-            truck_number: preview.registration_number.clone(),
-            gate: preview.gate_no.clone(),
-            status: after_status.to_string(),
-            status_label: truck_status(&preview).1.to_string(),
-            changed_at: now_iso(),
-            duration_secs: 30,
-            active_truck_number: active.map(|t| t.registration_number.clone()),
-            active_truck_status: active.map(|t| truck_status(t).1.to_string()),
-            next_truck_number: next.map(|t| t.registration_number.clone()),
-            next_truck_status: next.map(|t| truck_status(t).1.to_string()),
-            queue_trucks: Some(
-                queue_snapshot
-                    .iter()
-                    .map(|t| serde_json::to_value(t).unwrap_or_default())
-                    .collect::<Vec<_>>(),
-            ),
-            queue_gates: Some(
-                self.gates
-                    .iter()
-                    .map(|gate| {
-                        serde_json::json!({
-                            "number": gate.number,
-                            "loadingDurationMins": gate.loading_duration_mins,
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            ),
+        let Some(truck) = self.trucks.iter().find(|t| t.id == id && !t.is_out) else {
+            return;
         };
-        crate::backend::trucks::publish_truck_alert(core, alert);
+        publish_status_alert(&self.queue_context(core), &self.trucks, truck);
+        toasts.push(Toast::new(ToastKind::Info, "Truck called again"));
+    }
 
-        // Ask every paired player to resync immediately.
-        if let Ok(screens) = crate::backend::screens::get_screens(&core.pool) {
-            for screen in screens.iter().filter(|s| s.pairing_status == "paired") {
-                let _ = crate::backend::screens::force_sync_screen(core, screen.id.clone());
-            }
-        }
-
-        if value && field == TruckField::Out {
-            toasts.push(Toast::new(
-                ToastKind::Success,
-                format!(
-                    "Truck \"{}\" dispatched and saved to database",
-                    preview.registration_number
-                ),
-            ));
-        }
+    fn print_pass(&self, core: &Arc<AppCore>, toasts: &mut Vec<Toast>, id: &str) {
+        use crate::backend::gate_pass;
+        let Some(truck) = self.trucks.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let printed = truck_details(&core.pool, id)
+            .and_then(|details| gate_pass::write_gate_pass(&core.config_dir, truck, &details))
+            .and_then(|path| gate_pass::open_with_system(&path));
+        toasts.push(match printed {
+            Ok(()) => Toast::new(ToastKind::Info, "Gate pass opened for printing"),
+            Err(error) => Toast::new(ToastKind::Error, format!("Gate pass failed: {error}")),
+        });
     }
 
     fn handle_move(&mut self, core: &Arc<AppCore>, toasts: &mut Vec<Toast>, id: &str, up: bool) {
+        let _lock = lock_queue();
+        if !self.reload_queue(core, toasts) {
+            return;
+        }
         let Some(index) = self.trucks.iter().position(|t| t.id == id) else {
             return;
         };
@@ -864,7 +1154,11 @@ impl TrucksPage {
     }
 
     fn handle_delete(&mut self, core: &Arc<AppCore>, toasts: &mut Vec<Toast>, id: &str) {
-        if let Some(index) = self.trucks.iter().position(|t| t.id == id) {
+        let _lock = lock_queue();
+        if !self.reload_queue(core, toasts) {
+            return;
+        }
+        if let Some(index) = self.trucks.iter().position(|t| t.id == id && !t.is_out) {
             let removed = self.trucks.remove(index);
             self.persist(core);
             toasts.push(Toast::new(
@@ -923,6 +1217,13 @@ impl TrucksPage {
         }
     }
 
+    /// Optional gate entry details, shared by the add and edit dialogs.
+    fn details_form(ui: &mut egui::Ui, details: &mut TruckDetails) {
+        widgets::labeled_text(ui, "Driver phone (optional)", &mut details.driver_phone, "98765 43210");
+        widgets::labeled_text(ui, "Transporter (optional)", &mut details.transporter, "Company name");
+        widgets::labeled_text(ui, "Purpose (optional)", &mut details.purpose, "Loading, unloading...");
+    }
+
     fn draw_add_window(&mut self, ui: &mut egui::Ui, core: &Arc<AppCore>, toasts: &mut Vec<Toast>) {
         let mut open = true;
         super::layout::dialog(ui, "Add truck", 500.0)
@@ -941,37 +1242,39 @@ impl TrucksPage {
                 Self::truck_form(ui, &gates, &mut reg, &mut gate);
                 self.f_reg_no = reg;
                 self.f_gate_no = gate;
+                Self::details_form(ui, &mut self.f_details);
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Add Truck").clicked() {
+                    let add = ui.button("Add Truck").clicked();
+                    let add_and_print = ui.button("Add and print pass").clicked();
+                    if add || add_and_print {
                         if self.f_reg_no.trim().is_empty() || self.f_gate_no.trim().is_empty() {
                             toasts.push(Toast::new(
                                 ToastKind::Error,
                                 "Fill the truck number and gate",
                             ));
                         } else {
-                            let truck = ActiveTruck {
-                                id: uuid::Uuid::new_v4().to_string(),
-                                registration_number: self.f_reg_no.trim().to_string(),
-                                gate_no: Some(self.f_gate_no.trim().to_lowercase()),
-                                is_waiting: true,
-                                is_loading: false,
-                                is_in: false,
-                                is_out: false,
-                                waiting_at: Some(now_iso()),
-                                loading_at: None,
-                                in_at: None,
-                                out_at: None,
-                                created_at: now_iso(),
-                                loading_duration: None,
-                            };
-                            self.trucks.push(truck);
-                            self.persist(core);
-                            toasts.push(Toast::new(
-                                ToastKind::Success,
-                                format!("Truck \"{}\" added", self.f_reg_no.trim()),
-                            ));
-                            self.show_add = false;
+                            let added = add_truck(
+                                &self.queue_context(core),
+                                &self.f_reg_no,
+                                &self.f_gate_no,
+                                &self.f_details,
+                                false,
+                            );
+                            match added {
+                                Ok(truck) => {
+                                    self.refresh(core);
+                                    if add_and_print {
+                                        self.print_pass(core, toasts, &truck.id);
+                                    }
+                                    toasts.push(Toast::new(
+                                        ToastKind::Success,
+                                        format!("Truck \"{}\" added", self.f_reg_no.trim()),
+                                    ));
+                                    self.show_add = false;
+                                }
+                                Err(error) => toasts.push(Toast::new(ToastKind::Error, error)),
+                            }
                         }
                     }
                     if ui.button("Cancel").clicked() {
@@ -1007,6 +1310,7 @@ impl TrucksPage {
                 Self::truck_form(ui, &gates, &mut reg, &mut gate);
                 self.f_reg_no = reg;
                 self.f_gate_no = gate;
+                Self::details_form(ui, &mut self.f_details);
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Save Changes").clicked() {
@@ -1016,12 +1320,22 @@ impl TrucksPage {
                                     ToastKind::Error,
                                     "Fill the truck number and gate",
                                 ));
+                            } else if let Err(error) = self.f_details.cleaned() {
+                                toasts.push(Toast::new(ToastKind::Error, error));
                             } else {
-                                if let Some(truck) = self.trucks.iter_mut().find(|t| t.id == id) {
+                                let _lock = lock_queue();
+                                if !self.reload_queue(core, toasts) {
+                                    return;
+                                }
+                                if let Some(truck) =
+                                    self.trucks.iter_mut().find(|t| t.id == id && !t.is_out)
+                                {
                                     truck.registration_number = self.f_reg_no.trim().to_string();
                                     truck.gate_no = Some(self.f_gate_no.trim().to_lowercase());
                                 }
                                 self.persist(core);
+                                let actor = self.actor.clone();
+                                self.store_details(core, toasts, &id, Some(&actor));
                                 toasts.push(Toast::new(ToastKind::Success, "Truck updated"));
                                 self.editing = None;
                             }
@@ -1037,7 +1351,7 @@ impl TrucksPage {
         }
     }
 
-    fn draw_details_window(&mut self, ui: &mut egui::Ui, toasts: &mut Vec<Toast>) {
+    fn draw_details_window(&mut self, ui: &mut egui::Ui, core: &Arc<AppCore>, toasts: &mut Vec<Toast>) {
         let mut open = true;
         super::layout::dialog(ui, "Truck details", 500.0)
             .id(egui::Id::unique("truck-details-window"))
@@ -1077,6 +1391,16 @@ impl TrucksPage {
                             .to_uppercase()
                     ),
                 );
+                let details = truck_details(&core.pool, &truck.id).unwrap_or_default();
+                for (label, value) in [
+                    ("Driver phone", &details.driver_phone),
+                    ("Transporter", &details.transporter),
+                    ("Purpose", &details.purpose),
+                ] {
+                    if !value.is_empty() {
+                        theme::muted(ui, &format!("{label}: {value}"));
+                    }
+                }
                 ui.add_space(8.0);
                 let steps: [(&str, bool, Option<String>); 3] = [
                     ("1 · Waiting", truck.is_waiting, truck.waiting_at.clone()),
@@ -1135,6 +1459,17 @@ impl TrucksPage {
                 }
                 theme::muted(ui, &format!("Token created: {}", truck.created_at));
                 ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if !truck.is_out && ui.button("Print gate pass").clicked() {
+                        self.print_pass(core, toasts, &truck.id);
+                    }
+                    if !truck.is_out
+                        && truck.is_loading
+                        && ui.button("Call again").clicked()
+                    {
+                        self.call_again(core, toasts, &truck.id);
+                    }
+                });
                 if ui.button("Copy status").clicked() {
                     ui.ctx().copy_text(format!(
                         "{} | {} | gate {}",
@@ -1204,19 +1539,19 @@ impl TrucksPage {
                                         .color(theme::tokens(ui).muted),
                                 );
                                 ui.end_row();
-                                for (index, (reg, gate)) in preview.iter().take(150).enumerate() {
+                                for (index, row) in preview.iter().take(150).enumerate() {
                                     ui.label(
                                         egui::RichText::new((index + 1).to_string())
                                             .size(11.5)
                                             .color(theme::tokens(ui).muted),
                                     );
                                     ui.label(
-                                        egui::RichText::new(reg.clone())
+                                        egui::RichText::new(row.reg.clone())
                                             .size(12.0)
                                             .color(theme::tokens(ui).text),
                                     );
                                     ui.label(
-                                        egui::RichText::new(gate.clone())
+                                        egui::RichText::new(row.gate.clone())
                                             .size(12.0)
                                             .color(theme::tokens(ui).text),
                                     );
@@ -1226,7 +1561,7 @@ impl TrucksPage {
                     });
                 theme::muted(
                     ui,
-                    "Expected columns: truck_number, gate (lower-case like d1, d2).",
+                    "Columns: truck_number, gate (like d1, d2). Optional: driver_phone, transporter, purpose.",
                 );
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1237,12 +1572,27 @@ impl TrucksPage {
                         .clicked()
                     {
                         let waiting_at = now_iso();
-                        for (reg, gate) in preview {
+                        let _lock = lock_queue();
+                        if !self.reload_queue(core, toasts) {
+                            return;
+                        }
+                        let mut entry_details = Vec::new();
+                        let mut bad_phones = 0;
+                        let mut count = 0;
+                        for ImportRow { reg, gate, mut details } in preview {
                             if reg.trim().is_empty() {
                                 continue;
                             }
+                            // A bad phone number must not cost the whole truck.
+                            if details.cleaned().is_err() {
+                                details.driver_phone.clear();
+                                bad_phones += 1;
+                            }
+                            let id = uuid::Uuid::new_v4().to_string();
+                            entry_details.push((id.clone(), details));
+                            count += 1;
                             self.trucks.push(ActiveTruck {
-                                id: uuid::Uuid::new_v4().to_string(),
+                                id,
                                 registration_number: reg.trim().to_string(),
                                 gate_no: Some(gate.trim().to_lowercase()),
                                 is_waiting: true,
@@ -1257,8 +1607,19 @@ impl TrucksPage {
                                 loading_duration: None,
                             });
                         }
-                        let count = self.trucks.len();
                         self.persist(core);
+                        for (id, details) in entry_details {
+                            if let Err(error) = save_truck_details(&core.pool, &id, &details, None) {
+                                tracing::error!("Imported details not saved: {error}");
+                            }
+                        }
+                        self.transporters = transporters(&core.pool).unwrap_or_default();
+                        if bad_phones > 0 {
+                            toasts.push(Toast::new(
+                                ToastKind::Error,
+                                format!("{bad_phones} phone numbers were not valid and were skipped"),
+                            ));
+                        }
                         toasts.push(Toast::new(
                             ToastKind::Success,
                             format!("{count} trucks imported"),
@@ -1317,11 +1678,7 @@ impl TrucksPage {
                         Ok(result) => {
                             let mut rows = Vec::new();
                             for row in result.tables.iter().flat_map(|t| t.rows.iter()) {
-                                let reg = lookup_field(row, &REG_KEYS);
-                                let gate = lookup_field(row, &GATE_KEYS);
-                                if !reg.is_empty() {
-                                    rows.push((reg, gate));
-                                }
+                                rows.extend(import_row(row));
                             }
                             rows
                         }
@@ -1368,12 +1725,14 @@ impl TrucksPage {
             self.summary = Some(summary);
         }
         self.gates = crate::state::load_gate_store(&core.config_dir).gates;
+        self.transporters = transporters(&core.pool).unwrap_or_default();
+        self.long_wait_mins = long_wait_minutes(&core.pool);
         self.reload_after(core);
     }
 }
 
 /// Header/source mapping for delimited truck lists.
-fn parse_delimited_trucks(text: &str, delimiter: u8) -> Vec<(String, String)> {
+fn parse_delimited_trucks(text: &str, delimiter: u8) -> Vec<ImportRow> {
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .flexible(true)
@@ -1390,11 +1749,72 @@ fn parse_delimited_trucks(text: &str, delimiter: u8) -> Vec<(String, String)> {
                 row.insert(header.clone(), serde_json::Value::String(value.to_string()));
             }
         }
-        let reg = lookup_field(&row, &REG_KEYS);
-        let gate = lookup_field(&row, &GATE_KEYS);
-        if !reg.is_empty() {
-            rows.push((reg, gate));
-        }
+        rows.extend(import_row(&row));
     }
     rows
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    fn queued(id: &str) -> ActiveTruck {
+        ActiveTruck {
+            id: id.into(),
+            registration_number: id.into(),
+            gate_no: Some("d1".into()),
+            is_waiting: true,
+            is_loading: false,
+            is_in: false,
+            is_out: false,
+            waiting_at: None,
+            loading_at: None,
+            in_at: None,
+            out_at: None,
+            created_at: String::new(),
+            loading_duration: None,
+        }
+    }
+
+    #[test]
+    fn import_reads_the_optional_entry_columns() {
+        let rows = parse_delimited_trucks(
+            "Truck Number,Gate,Driver Phone,Transporter,Purpose\nGJ1,d1,9876543210,Shree,Loading\n,d2,,,\nGJ2,d2\n",
+            b',',
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].details.driver_phone, "9876543210");
+        assert_eq!(rows[0].details.transporter, "Shree");
+        assert_eq!(rows[0].details.purpose, "Loading");
+        assert_eq!((rows[1].reg.as_str(), rows[1].gate.as_str()), ("GJ2", "d2"));
+        assert_eq!(rows[1].details, TruckDetails::default());
+    }
+
+    #[test]
+    fn each_gate_moves_as_many_trucks_as_it_is_set_to() {
+        let trucks: Vec<ActiveTruck> = ["a", "b", "c", "d"].map(queued).to_vec();
+        let movable = |gates: &[GateConfig]| {
+            trucks.iter().filter(|t| can_load(&trucks, t, gates)).count()
+        };
+        let gate = |capacity| {
+            vec![GateConfig {
+                number: "d1".into(),
+                capacity,
+                ..Default::default()
+            }]
+        };
+        // Unconfigured gates keep the old limit of two.
+        assert_eq!(movable(&[]), 2);
+        assert_eq!(movable(&gate(1)), 1);
+        assert_eq!(movable(&gate(3)), 3);
+        assert_eq!(movable(&gate(0)), 1);
+        assert_eq!(estimated_wait_mins(&trucks, "d", &gate(2)), 30);
+        assert_eq!(estimated_wait_mins(&trucks, "d", &gate(1)), 90);
+        // A gates.json written by an older version has no capacity.
+        let old: GateConfig = serde_json::from_str(
+            r#"{"id":"1","number":"d1","purpose":"playlist","production_dashboard_id":null,"playlist_id":null,"loading_duration_mins":30}"#,
+        )
+        .unwrap();
+        assert_eq!(old.capacity, 2);
+    }
 }

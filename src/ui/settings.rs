@@ -144,7 +144,7 @@ impl SettingsPage {
                 ui.label(egui::RichText::new("Send a pairing request to the controller, then approve it there to assign this player to a screen.").size(13.0).color(theme::tokens(ui).text));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(" Request pairing").clicked() {
+                    if ui.button("Request pairing").clicked() {
                         match core.block_on(crate::backend::network::request_player_pairing(core)) {
                             Ok(request) => {
                                 self.pending_pairing_code = Some(request.code.clone());
@@ -256,7 +256,7 @@ impl SettingsPage {
                                         }
                                     }
                                 });
-                            if ui.button("✓ Approve").clicked() {
+                            if ui.button("Approve").clicked() {
                                 match self.pairing_screen_choice.get(&request.id) {
                                     Some(screen_id) => {
                                         match crate::backend::network::approve_pairing_request(
@@ -344,8 +344,18 @@ impl SettingsPage {
                 } else {
                     0.0
                 };
-                let bar = egui::ProgressBar::new(fraction).desired_width(ui.available_width());
-                ui.add(bar);
+                ui.add_space(4.0);
+                let t = theme::tokens(ui);
+                let (track, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width().max(120.0), 6.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(track, 3.0, theme::with_alpha(t.muted, 0.18));
+                let mut used = track;
+                used.set_width(track.width() * fraction);
+                if fraction > 0.0 {
+                    ui.painter().rect_filled(used, 3.0, t.primary_fill);
+                }
             }
         });
         ui.add_space(8.0);
@@ -410,6 +420,210 @@ impl SettingsPage {
                     ui,
                     "Run checks to see discovery, TCP and controller-health results.",
                 );
+            }
+        });
+        ui.add_space(8.0);
+
+        // ── Truck alerts ────────────────────────────────────────────────────
+        widgets::section_header(ui, "Truck alerts");
+        theme::card(ui, |ui| {
+            let mut minutes = crate::backend::trucks::long_wait_minutes(&core.pool);
+            let changed = ui
+                .horizontal(|ui| {
+                    ui.label("Warn when a truck has waited");
+                    ui.add(
+                        egui::DragValue::new(&mut minutes)
+                            .range(0..=1440)
+                            .suffix(" min"),
+                    )
+                    .changed()
+                })
+                .inner;
+            theme::muted(
+                ui,
+                "Shown on this PC: a notice and a line on the Trucks page. 0 turns it off.",
+            );
+            if changed {
+                if let Err(error) =
+                    crate::backend::trucks::set_long_wait_minutes(&core.pool, minutes)
+                {
+                    toasts.push(Toast::new(
+                        ToastKind::Error,
+                        format!("Alert limit not saved: {error}"),
+                    ));
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        // ── Driver phone numbers ────────────────────────────────────────────
+        widgets::section_header(ui, "Driver phone numbers");
+        theme::card(ui, |ui| {
+            let mut days = crate::backend::trucks::phone_keep_days(&core.pool);
+            let changed = ui
+                .horizontal(|ui| {
+                    ui.label("Delete after dispatch + days");
+                    ui.add(egui::DragValue::new(&mut days).range(0..=3650))
+                        .changed()
+                })
+                .inner;
+            theme::muted(
+                ui,
+                "0 keeps them. Deletion runs about once an hour and cannot be undone here. Older backup copies still contain the numbers.",
+            );
+            if changed {
+                if let Err(error) = crate::backend::trucks::set_phone_keep_days(&core.pool, days) {
+                    toasts.push(Toast::new(
+                        ToastKind::Error,
+                        format!("Setting not saved: {error}"),
+                    ));
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        // ── Phone access ────────────────────────────────────────────────────
+        if role == DeviceRole::Controller {
+            widgets::section_header(ui, "Phone access");
+            theme::card(ui, |ui| {
+                let mut on = crate::lan::phone::enabled(&core.pool);
+                if ui
+                    .checkbox(&mut on, "Allow phones to open the gate page")
+                    .changed()
+                {
+                    if let Err(error) = crate::lan::phone::set_enabled(&core.pool, on) {
+                        toasts.push(Toast::new(
+                            ToastKind::Error,
+                            format!("Phone access not saved: {error}"),
+                        ));
+                    }
+                }
+                if on {
+                    let port = core.server_port.lock().map(|port| *port).unwrap_or(0);
+                    let address = match local_ip_address::local_ip() {
+                        Ok(ip) if port != 0 => format!("http://{ip}:{port}/phone"),
+                        _ => "not available yet (is the network connected?)".to_string(),
+                    };
+                    widgets::detail_line(ui, "Open on the phone", &address);
+                }
+                theme::muted(
+                    ui,
+                    "People sign in with their app account and can add trucks and mark Loading in and Loading out. The connection is not encrypted: use it only on the plant's own Wi-Fi, never over the internet or a guest network.",
+                );
+            });
+            ui.add_space(8.0);
+        }
+
+        // ── Voice announcements ─────────────────────────────────────────────
+        widgets::section_header(ui, "Voice announcements");
+        theme::card(ui, |ui| {
+            let mut on = crate::voice::enabled(&core.pool);
+            if ui
+                .checkbox(&mut on, "Announce truck calls on this PC")
+                .changed()
+            {
+                let saved = crate::voice::set_enabled(&core.pool, on)
+                    .and_then(|()| crate::voice::create_folders(&core.config_dir));
+                if let Err(error) = saved {
+                    toasts.push(Toast::new(
+                        ToastKind::Error,
+                        format!("Voice setting not saved: {error}"),
+                    ));
+                }
+            }
+            theme::muted(
+                ui,
+                "A truck is announced when it is marked Loading in. Turn this on only on the PC connected to the speaker.",
+            );
+            let dir = crate::voice::voice_dir(&core.config_dir);
+            widgets::detail_line(ui, "Recordings folder", &dir.display().to_string());
+            for (code, label) in crate::voice::LANGUAGES {
+                let missing = crate::voice::missing_clips(&dir.join(code)).len();
+                let state = match missing {
+                    0 => "recordings complete".to_string(),
+                    n => format!("{n} of 38 recordings missing"),
+                };
+                theme::muted(ui, &format!("{label} ({code}): {state}"));
+            }
+            theme::muted(
+                ui,
+                "Without recordings the computer's own voice speaks in English. The file names are listed in the README.",
+            );
+            ui.add_space(4.0);
+            if ui.button("Test announcement").clicked() {
+                let dir = core.config_dir.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = crate::voice::announce(&dir, "GJ 05 AB 1234", Some("d1")) {
+                        tracing::warn!("Test announcement failed: {error}");
+                    }
+                });
+                toasts.push(Toast::new(
+                    ToastKind::Info,
+                    "Playing test announcement. If you hear nothing, check the speaker volume.",
+                ));
+            }
+        });
+        ui.add_space(8.0);
+
+        // ── Support ─────────────────────────────────────────────────────────
+        widgets::section_header(ui, "Support");
+        theme::card(ui, |ui| {
+            theme::muted(
+                ui,
+                "Saves the app log and a summary of this PC's setup in one ZIP to send for help. It does not include the database, passwords or driver details. It does include screen names and network addresses.",
+            );
+            ui.add_space(4.0);
+            if ui.button("Export support file").clicked() {
+                let name = format!(
+                    "clarix-support-{}.zip",
+                    chrono::Local::now().format("%Y-%m-%d")
+                );
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("ZIP archive", &["zip"])
+                    .set_file_name(name)
+                    .save_file()
+                {
+                    toasts.push(
+                        match crate::support::export_support_file(&core.pool, &core.config_dir, &path)
+                        {
+                            Ok(()) => Toast::new(ToastKind::Success, "Support file saved"),
+                            Err(error) => Toast::new(
+                                ToastKind::Error,
+                                format!("Export failed: {error}"),
+                            ),
+                        },
+                    );
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        // ── Backups ─────────────────────────────────────────────────────────
+        widgets::section_header(ui, "Database backups");
+        theme::card(ui, |ui| {
+            let dir = crate::backend::backup::backup_dir(&core.config_dir);
+            let last = crate::backend::backup::latest_backup(&dir)
+                .map(|time| {
+                    chrono::DateTime::<chrono::Local>::from(time)
+                        .format("%d %b %Y, %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "None yet".to_string());
+            widgets::detail_line(ui, "Last backup", &last);
+            widgets::detail_line(ui, "Folder", &dir.display().to_string());
+            theme::muted(
+                ui,
+                "A copy is saved every day and the last 14 are kept. Images and videos are not included. Copy the folder to another drive from time to time; the restore steps are in the README.",
+            );
+            ui.add_space(4.0);
+            if ui.button("Back up now").clicked() {
+                match crate::backend::backup::backup_now(&core.pool, &core.config_dir, &dir) {
+                    Ok(()) => toasts.push(Toast::new(ToastKind::Success, "Database backed up")),
+                    Err(error) => toasts.push(Toast::new(
+                        ToastKind::Error,
+                        format!("Backup failed: {error}"),
+                    )),
+                }
             }
         });
         ui.add_space(8.0);

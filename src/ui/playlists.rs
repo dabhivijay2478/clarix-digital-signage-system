@@ -76,7 +76,7 @@ impl PlaylistsPage {
 
         // Toolbar
         ui.horizontal_wrapped(|ui| {
-            if theme::primary_button(ui, "+ New playlist").clicked() {
+            if theme::primary_button(ui, "Add playlist").clicked() {
                 self.create_dialog = Some(CreateDraft {
                     name: String::new(),
                     transition: 1,
@@ -118,18 +118,10 @@ impl PlaylistsPage {
                                             Some(EditingPlaylist::from_playlist(playlist));
                                     }
                                 }
-                                theme::badge(
-                                    ui,
-                                    &format!("{} items", playlist.items.len()),
-                                    theme::tokens(ui).primary,
-                                );
-                                theme::badge(
-                                    ui,
-                                    TRANSITIONS[transition_index(&playlist.transition)],
-                                    theme::tokens(ui).muted,
-                                );
+                                theme::tag(ui, &format!("{} items", playlist.items.len()));
+                                theme::tag(ui, TRANSITIONS[transition_index(&playlist.transition)]);
                                 if playlist.loop_enabled {
-                                    theme::badge(ui, "loops", theme::tokens(ui).green);
+                                    theme::tag(ui, "Loops");
                                 }
                             });
                             let names = playlist
@@ -267,10 +259,10 @@ impl PlaylistsPage {
                             .size(12.0)
                             .color(theme::tokens(ui).muted),
                     );
-                    if ui.button(" Schedule").clicked() {
+                    if ui.button("Schedule").clicked() {
                         schedule_opens.push(index);
                     }
-                    if count > 1 && ui.button("✕").on_hover_text("Remove item").clicked() {
+                    if count > 1 && ui.button("Remove").on_hover_text("Remove item").clicked() {
                         removals.push(index);
                     }
                 });

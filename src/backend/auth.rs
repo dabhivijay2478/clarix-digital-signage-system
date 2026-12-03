@@ -2,10 +2,105 @@ use chrono::{Duration, Utc};
 use rusqlite::{params, OptionalExtension};
 
 use crate::{
-    auth_config::configured_admin_user,
     models::{AdminRole, AuthSession, AuthUser, TeamInvite},
     state::AppCore,
 };
+
+/// Accounts created before Argon2 use `sha256$<salt>$<hex>`.
+const LEGACY_PREFIX: &str = "sha256$";
+const ARGON2_PREFIX: &str = "$argon2";
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// Argon2id hash in PHC string format.
+pub fn hash_password(password: &str) -> String {
+    use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
+    let salt = SaltString::generate(&mut OsRng);
+    argon2::Argon2::default()
+        .hash_password(password.trim().as_bytes(), &salt)
+        .expect("Argon2 default parameters are valid")
+        .to_string()
+}
+
+/// Verify against an Argon2 hash, or a legacy SHA-256 hash (upgraded on the
+/// next login). Plain-text values are never accepted.
+pub fn verify_password(password: &str, stored: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+    use sha2::{Digest, Sha256};
+    if let Some(rest) = stored.strip_prefix(LEGACY_PREFIX) {
+        let Some((salt, hex)) = rest.split_once('$') else { return false };
+        let digest = Sha256::digest(format!("{salt}:{}", password.trim()).as_bytes());
+        return format!("{digest:x}") == hex;
+    }
+    PasswordHash::new(stored).is_ok_and(|hash| {
+        argon2::Argon2::default()
+            .verify_password(password.trim().as_bytes(), &hash)
+            .is_ok()
+    })
+}
+
+/// Hash any password an older version stored as plain text, so those accounts
+/// keep working although plain text is no longer accepted at login.
+pub fn hash_plaintext_passwords(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    let rows = conn
+        .prepare("SELECT id, password_hash FROM users")?
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut upgraded = 0;
+    for (id, stored) in rows {
+        if stored.starts_with(LEGACY_PREFIX) || stored.starts_with(ARGON2_PREFIX) {
+            continue;
+        }
+        conn.execute(
+            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            params![hash_password(&stored), id],
+        )?;
+        upgraded += 1;
+    }
+    Ok(upgraded)
+}
+
+/// True on a fresh install: no account exists yet.
+pub fn needs_first_admin(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM users)", [], |row| row.get(0))
+}
+
+/// Create the first administrator. Does nothing once any account exists.
+pub fn create_first_admin(
+    core: &AppCore,
+    name: String,
+    email: String,
+    password: String,
+) -> Result<AuthSession, String> {
+    let name = name.trim().to_string();
+    let email = email.trim().to_lowercase();
+    if name.is_empty() || !email.contains('@') {
+        return Err("Enter your name and a valid email.".to_string());
+    }
+    if password.trim().chars().count() < MIN_PASSWORD_LEN {
+        return Err(format!("Use a password of at least {MIN_PASSWORD_LEN} characters."));
+    }
+    let conn = core.pool.get().map_err(|e| e.to_string())?;
+    // One statement, so two callers cannot both create a "first" admin.
+    let inserted = conn
+        .execute(
+            "INSERT INTO users (id, name, email, password_hash, role, is_developer, created_at, updated_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, 1, ?6, ?6 WHERE NOT EXISTS (SELECT 1 FROM users)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                name,
+                email,
+                hash_password(&password),
+                AdminRole::SuperAdmin.as_str(),
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    drop(conn);
+    if inserted == 0 {
+        return Err("An account already exists. Sign in instead.".to_string());
+    }
+    login_user(core, email, password)
+}
 
 pub fn parse_date(value: String) -> chrono::DateTime<Utc> {
     chrono::DateTime::parse_from_rfc3339(&value)
@@ -54,79 +149,19 @@ fn ensure_super_admin(core: &AppCore, token: &str) -> anyhow::Result<AuthUser> {
 }
 
 pub fn login_user(core: &AppCore, email: String, password: String) -> Result<AuthSession, String> {
+    login(&core.pool, &email, &password, Duration::days(7))
+}
+
+/// Checks the password and opens a session that lasts `lifetime`.
+pub fn login(
+    pool: &crate::db::DbPool,
+    email: &str,
+    password: &str,
+    lifetime: Duration,
+) -> Result<AuthSession, String> {
     let normalized_email = email.trim().to_lowercase();
-    let conn = core.pool.get().map_err(|e| e.to_string())?;
+    let conn = pool.get().map_err(|e| e.to_string())?;
 
-    // First, check if this is the env-based admin user
-    if let Some(admin) = configured_admin_user() {
-        if admin.email.to_lowercase().trim() == normalized_email {
-            // Compare plain-text password for env admin
-            if password.trim() != admin.password.trim() {
-                return Err("Invalid email or password.".to_string());
-            }
-
-            // Upsert env admin user in DB
-            let now = Utc::now().to_rfc3339();
-            let existing_id: Option<String> = conn
-                .query_row(
-                    "SELECT id FROM users WHERE lower(email) = ?1",
-                    params![normalized_email],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-
-            let user_id = if let Some(uid) = existing_id {
-                conn.execute(
-                    "UPDATE users SET name = ?1, email = ?2, password_hash = ?3, role = ?4, is_developer = ?5, updated_at = ?6 WHERE id = ?7",
-                    params![admin.name, admin.email, admin.password, admin.role, admin.is_developer, now, uid],
-                )
-                .map_err(|e| e.to_string())?;
-                uid
-            } else {
-                let new_id = uuid::Uuid::new_v4().to_string();
-                conn.execute(
-                    "INSERT INTO users (id, name, email, password_hash, role, is_developer, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                    params![new_id, admin.name, admin.email, admin.password, admin.role, admin.is_developer, now],
-                )
-                .map_err(|e| e.to_string())?;
-                new_id
-            };
-
-            // Create session
-            let token = uuid::Uuid::new_v4().to_string();
-            let created_at = Utc::now();
-            let expires_at = created_at + Duration::days(7);
-            conn.execute(
-                "INSERT INTO sessions (id, user_id, token, created_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    uuid::Uuid::new_v4().to_string(),
-                    user_id,
-                    token,
-                    created_at.to_rfc3339(),
-                    expires_at.to_rfc3339(),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-
-            return Ok(AuthSession {
-                token,
-                expires_at,
-                user: AuthUser {
-                    id: user_id,
-                    name: admin.name,
-                    email: admin.email,
-                    role: AdminRole::from_str(&admin.role),
-                    is_developer: admin.is_developer,
-                    created_at: parse_date(now),
-                },
-            });
-        }
-    }
-
-    // Check for regular users (invited users) — plain text password comparison
     let user_row: Option<(String, String, String, String, bool, String)> = conn
         .query_row(
             "SELECT id, name, email, role, is_developer, password_hash FROM users WHERE lower(email) = ?1",
@@ -146,13 +181,19 @@ pub fn login_user(core: &AppCore, email: String, password: String) -> Result<Aut
         .map_err(|e| e.to_string())?;
 
     if let Some((user_id, name, user_email, role_str, is_developer, stored_password)) = user_row {
-        if password.trim() != stored_password.trim() {
+        if !verify_password(password, &stored_password) {
             return Err("Invalid email or password.".to_string());
+        }
+        if !stored_password.starts_with(ARGON2_PREFIX) {
+            let _ = conn.execute(
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                params![hash_password(password), user_id],
+            );
         }
 
         let token = uuid::Uuid::new_v4().to_string();
         let created_at = Utc::now();
-        let expires_at = created_at + Duration::days(7);
+        let expires_at = created_at + lifetime;
         conn.execute(
             "INSERT INTO sessions (id, user_id, token, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -315,7 +356,7 @@ pub fn accept_team_invite(
             user_id,
             name.trim(),
             invite.email,
-            password.trim(),
+            hash_password(&password),
             invite.role.as_str(),
             invite.is_developer,
             now.to_rfc3339(),
@@ -348,16 +389,6 @@ pub fn accept_team_invite(
     Ok(AuthSession { token, expires_at, user })
 }
 
-pub fn get_role_permissions(core: &AppCore, token: &str) -> Result<Vec<String>, String> {
-    let user = user_by_token_string(core, token)?
-        .ok_or_else(|| "Please log in again.".to_string())?;
-    // Dev users get full access; others get no permissions (UI handles role defaults)
-    Ok(if user.is_developer {
-        vec!["all".to_string()]
-    } else {
-        Vec::new()
-    })
-}
 
 pub fn delete_team_invite(core: &AppCore, token: &str, invite_id: String) -> Result<(), String> {
     let conn = core.pool.get().map_err(|e| e.to_string())?;
@@ -411,10 +442,78 @@ pub fn reset_team_member_password(
     let now = Utc::now().to_rfc3339();
     conn.execute(
         "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
-        params![new_password.trim(), now, user_id],
+        params![hash_password(&new_password), now, user_id],
     )
     .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_argon2_and_legacy_hashes_but_never_plain_text() {
+        use sha2::{Digest, Sha256};
+        let hash = hash_password("correct horse");
+        assert!(hash.starts_with("$argon2id$"));
+        assert_ne!(hash, hash_password("correct horse"), "salted");
+        assert!(verify_password("correct horse", &hash));
+        assert!(!verify_password("wrong", &hash));
+
+        let legacy = format!("sha256$salt${:x}", Sha256::digest(b"salt:old-pass"));
+        assert!(verify_password("old-pass", &legacy));
+        assert!(!verify_password("wrong", &legacy));
+
+        assert!(!verify_password("plain", "plain"));
+    }
+
+    #[test]
+    fn first_run_creates_one_admin_and_hashes_old_plain_text() {
+        let dir = std::env::temp_dir().join(format!("clarix-users-{}", uuid::Uuid::new_v4()));
+        let pool = crate::db::init_db(&dir.to_string_lossy()).unwrap();
+        let conn = pool.get().unwrap();
+        // A developer shell may have ADMIN_USER set, which seeds an account.
+        conn.execute("DELETE FROM users", []).unwrap();
+        assert!(needs_first_admin(&conn).unwrap());
+        conn.execute(
+            "INSERT INTO users (id, name, email, password_hash, role, is_developer, created_at, updated_at)
+             VALUES ('u1', 'Old', 'old@example.test', 'plain-pass', 'Manager', 0, '', '')",
+            [],
+        )
+        .unwrap();
+        assert!(!needs_first_admin(&conn).unwrap());
+        assert_eq!(hash_plaintext_passwords(&conn).unwrap(), 1);
+        assert_eq!(hash_plaintext_passwords(&conn).unwrap(), 0);
+        let stored: String = conn
+            .query_row("SELECT password_hash FROM users WHERE id = 'u1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(verify_password("plain-pass", &stored));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn first_admin_can_be_created_only_once_and_can_sign_in() {
+        let dir = std::env::temp_dir().join(format!("clarix-first-{}", uuid::Uuid::new_v4()));
+        let pool = crate::db::init_db(&dir.to_string_lossy()).unwrap();
+        pool.get().unwrap().execute("DELETE FROM users", []).unwrap();
+        let runtime = std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let core = AppCore::new(pool, dir.clone(), runtime);
+        let create = |email: &str, password: &str| {
+            create_first_admin(&core, "Asha".into(), email.into(), password.into())
+        };
+
+        assert!(create("asha@example.test", "short").is_err());
+        assert!(create("not-an-email", "long-enough-1").is_err());
+        let session = create(" Asha@Example.test ", "long-enough-1").unwrap();
+        assert!(session.user.is_developer);
+        assert_eq!(session.user.email, "asha@example.test");
+        assert!(create("second@example.test", "long-enough-2").is_err());
+        assert!(login_user(&core, "asha@example.test".into(), "long-enough-1".into()).is_ok());
+        assert!(login_user(&core, "asha@example.test".into(), "wrong".into()).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

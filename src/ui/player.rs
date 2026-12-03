@@ -320,10 +320,11 @@ impl PlayerPage {
             self.data_last_refresh = Instant::now();
             self.refresh_data(core);
         }
+        // Same rule as the drawing code: a screen can be a gate board through
+        // its assigned gates even when its own purpose says "playlist".
         if self
-            .screen()
-            .map(|screen| screen.purpose == "truck_gate")
-            .unwrap_or(false)
+            .gate_purpose(core)
+            .is_some_and(|(_, purpose)| purpose == "truck_gate")
         {
             self.active_trucks =
                 crate::backend::trucks::get_active_trucks(&core.pool).unwrap_or_default();
@@ -669,6 +670,21 @@ impl PlayerPage {
             );
         }
         signage::page_indicator(ui.painter(), rect, &layout, scale);
+        if crate::lan::truck_feed::data_is_stale(&core.pool) {
+            let banner = egui::Rect::from_min_max(
+                bounds.min,
+                egui::pos2(bounds.right(), bounds.top() + 56.0 * scale),
+            );
+            let painter = ui.painter_at(banner);
+            painter.rect_filled(banner, 8.0, S::AMBER);
+            signage::text(
+                &painter,
+                banner,
+                "NO CONNECTION TO THE MAIN PC - THIS LIST MAY BE OUT OF DATE",
+                24.0 * scale,
+                S::BG,
+            );
+        }
     }
 }
 

@@ -10,6 +10,8 @@ pub fn spawn_all(core: Arc<AppCore>) {
     core.runtime.clone().spawn(async move {
         tokio::spawn(server_task(core.clone()));
         tokio::spawn(register_loop(core.clone()));
+        tokio::spawn(backup_loop(core.clone()));
+        tokio::spawn(voice_loop(core.clone()));
         tokio::spawn(run_player_sync_guard(core));
     });
 }
@@ -55,6 +57,58 @@ async fn start_server(core: &Arc<AppCore>) -> anyhow::Result<u16> {
     .await
 }
 
+/// Speaks each truck that is moved to "Loading in", one at a time. Works on the
+/// controller and on a player, which relays the controller's alerts.
+async fn voice_loop(core: Arc<AppCore>) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut alerts = core.truck_alerts.0.subscribe();
+    loop {
+        let alert = match alerts.recv().await {
+            Ok(alert) => alert,
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        };
+        if alert.status != "loading" || !crate::voice::enabled(&core.pool) {
+            continue;
+        }
+        let dir = core.config_dir.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::voice::announce(&dir, &alert.truck_number, alert.gate.as_deref())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!("Announcement failed: {error}"),
+            Err(error) => tracing::warn!("Announcement task: {error}"),
+        }
+    }
+}
+
+/// Writes one database backup per day, checking hourly so a PC that is left on
+/// is covered too.
+async fn backup_loop(core: Arc<AppCore>) {
+    loop {
+        let job = core.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            // Before the backup, so that today's copy does not keep them.
+            match crate::backend::trucks::delete_old_phone_numbers(&job.pool, chrono::Utc::now()) {
+                Ok(0) => {}
+                Ok(count) => tracing::info!("Deleted {count} old driver phone numbers"),
+                Err(error) => tracing::error!("Could not delete old phone numbers: {error}"),
+            }
+            let dir = crate::backend::backup::backup_dir(&job.config_dir);
+            crate::backend::backup::backup_if_due(&job.pool, &job.config_dir, &dir)
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!("Database backup failed: {error}"),
+            Err(error) => tracing::error!("Database backup task: {error}"),
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
 /// Keeps the mDNS registration fresh and (re)starts peer discovery.
 async fn register_loop(core: Arc<AppCore>) {
     let mut discovery_ready = false;
@@ -96,7 +150,7 @@ async fn run_player_sync_guard(core: Arc<AppCore>) {
         if matches!(role, DeviceRole::Player) {
             let pool = core.pool.clone();
             let dir = core.config_dir.to_string_lossy().to_string();
-            crate::lan::server::run_player_sync_loop(pool, dir).await;
+            crate::lan::server::run_player_sync_loop(pool, dir, core.truck_alerts.clone()).await;
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }

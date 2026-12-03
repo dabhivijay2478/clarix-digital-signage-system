@@ -1,6 +1,7 @@
 # MG Enterprise — Admin User Configuration
 # ============================================================
-# Admin user is configured via the ADMIN_USER environment variable.
+# Optional. Without it, the first launch asks you to create the admin account.
+# ADMIN_USER is read at start-up only; it is never compiled into the app.
 #
 # Format:
 #   ADMIN_USER=email,password,name,role,is_developer

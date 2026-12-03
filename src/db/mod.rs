@@ -26,6 +26,7 @@ pub fn init_db(app_data_dir: &str) -> Result<DbPool> {
         }
     }
     tracing::info!("Initializing SQLite database at: {}", db_path.display());
+    let existed = db_path.exists();
 
     let manager = SqliteConnectionManager::file(db_path);
     let pool = r2d2::Pool::builder()
@@ -37,9 +38,21 @@ pub fn init_db(app_data_dir: &str) -> Result<DbPool> {
     conn.pragma_update(None, "journal_mode", &"WAL")?;
     conn.pragma_update(None, "busy_timeout", &5000)?;
 
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if existed && version < SCHEMA_VERSION {
+        // Nothing is changed unless this copy succeeds.
+        let copy = crate::backend::backup::before_upgrade(&conn, Path::new(app_data_dir))
+            .map_err(|error| anyhow::anyhow!("Could not back up before upgrading: {error}"))?;
+        tracing::info!("Database copied to {} before upgrading", copy.display());
+    }
+
     // Run schema migrations
     conn.execute_batch(SCHEMA)?;
     seed_admin_user(&conn)?;
+    let upgraded = crate::backend::auth::hash_plaintext_passwords(&conn)?;
+    if upgraded > 0 {
+        tracing::info!("Hashed {upgraded} plain-text password(s)");
+    }
 
     // Run dynamic migrations (in SQLite, we gracefully ignore column addition errors if they already exist)
     let _ = conn.execute("ALTER TABLE screens ADD COLUMN operating_hours TEXT DEFAULT '{}'", []);
@@ -104,9 +117,36 @@ pub fn init_db(app_data_dir: &str) -> Result<DbPool> {
         [],
     );
     seed_default_marquee(&conn)?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
 
     tracing::info!("SQLite Database initialized successfully with WAL mode");
     Ok(pool)
+}
+
+/// Raise this with every change to the tables, so that existing installs are
+/// copied before they are changed.
+const SCHEMA_VERSION: i64 = 1;
+
+/// Small device-local settings.
+pub fn setting(pool: &DbPool, key: &str) -> Option<String> {
+    pool.get().ok().and_then(|conn| {
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .ok()
+    })
+}
+
+pub fn set_setting(pool: &DbPool, key: &str, value: &str) -> Result<(), String> {
+    let conn = pool.get().map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
+        params![key, value],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 const SCHEMA: &str = r#"
@@ -156,6 +196,29 @@ const SCHEMA: &str = r#"
         created_at          TEXT NOT NULL,
         order_index         INTEGER NOT NULL DEFAULT 0,
         loading_duration    INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS truck_events (
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+        truck_id            TEXT NOT NULL,
+        registration_number TEXT NOT NULL,
+        gate_no             TEXT,
+        action              TEXT NOT NULL,
+        actor               TEXT NOT NULL,
+        at                  TEXT NOT NULL
+    );
+
+    -- Kept apart from active_trucks so personal data never reaches TV players.
+    CREATE TABLE IF NOT EXISTS truck_details (
+        truck_id     TEXT PRIMARY KEY,
+        driver_phone TEXT NOT NULL DEFAULT '',
+        transporter  TEXT NOT NULL DEFAULT '',
+        purpose      TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS content_items (
@@ -418,7 +481,7 @@ fn seed_admin_user(conn: &rusqlite::Connection) -> Result<()> {
         upsert_admin_user(conn, &admin)?;
         tracing::info!("Configured admin user ensured from ADMIN_USER");
     } else {
-        tracing::warn!("ADMIN_USER is not configured; no admin user was seeded");
+        tracing::debug!("ADMIN_USER is not configured; no admin user was seeded");
     }
 
     Ok(())
@@ -443,7 +506,7 @@ fn upsert_admin_user(conn: &rusqlite::Connection, admin: &AdminUserConfig) -> Re
             params![
                 admin.name.trim(),
                 admin.email.trim(),
-                admin.password.trim(),
+                crate::backend::auth::hash_password(&admin.password),
                 admin.role.trim(),
                 admin.is_developer,
                 now,
@@ -458,7 +521,7 @@ fn upsert_admin_user(conn: &rusqlite::Connection, admin: &AdminUserConfig) -> Re
                 uuid::Uuid::new_v4().to_string(),
                 admin.name.trim(),
                 admin.email.trim(),
-                admin.password.trim(),
+                crate::backend::auth::hash_password(&admin.password),
                 admin.role.trim(),
                 admin.is_developer,
                 now,
@@ -495,4 +558,126 @@ pub fn get_device_identity(pool: &DbPool) -> Result<DeviceIdentity> {
             })
         },
     ).map_err(Into::into)
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn an_older_database_is_copied_once_before_it_is_changed() {
+        let dir = std::env::temp_dir().join(format!("clarix-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let old = rusqlite::Connection::open(dir.join("clarix.db")).unwrap();
+            old.execute_batch("CREATE TABLE marker(value TEXT); INSERT INTO marker VALUES('old');")
+                .unwrap();
+        }
+        let copies = || {
+            std::fs::read_dir(dir.join("backups"))
+                .map(|entries| entries.flatten().map(|e| e.path()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        drop(init_db(&dir.to_string_lossy()).unwrap());
+        drop(init_db(&dir.to_string_lossy()).unwrap());
+        let made = copies();
+        assert_eq!(made.len(), 1);
+        let copy = rusqlite::Connection::open(&made[0]).unwrap();
+        let tables: i64 = copy
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tables, 1, "the copy is from before the upgrade");
+
+        // A new install has nothing to protect.
+        let fresh = dir.join("fresh");
+        drop(init_db(&fresh.to_string_lossy()).unwrap());
+        assert!(!fresh.join("backups").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod existing_install_tests {
+    use super::*;
+
+    /// The old tables repeat some columns that later `ALTER TABLE` lines add.
+    fn create_old_database(path: &Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let (tables, alters): (Vec<&str>, Vec<&str>) = include_str!("schema_2e8d1ee.sql")
+            .split_inclusive('\n')
+            .partition(|line| !line.starts_with("ALTER TABLE"));
+        conn.execute_batch(&tables.concat()).unwrap();
+        for alter in alters {
+            let _ = conn.execute(alter.trim(), []);
+        }
+        conn
+    }
+
+    #[test]
+    fn an_existing_install_keeps_its_users_trucks_and_gates() {
+        let dir = std::env::temp_dir().join(format!("clarix-existing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = create_old_database(&dir.join("clarix.db"));
+        old.execute_batch(
+            "INSERT INTO device_settings (singleton, device_id, display_name, role, service_port, protocol_version, current_revision)
+             VALUES (1, 'main', 'Main PC', 'Controller', 7420, 1, 9);
+             INSERT INTO users (id, name, email, password_hash, role, is_developer, created_at, updated_at)
+             VALUES ('u', 'Dispatch', 'dispatch@example.test', 'old plain pass', 'Manager', 0,
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO screens (id, name, purpose, gate, created_at)
+             VALUES ('s', 'Gate TV', 'truck_gate', 'd1', '2026-01-01T00:00:00Z');
+             INSERT INTO active_trucks (id, registration_number, gate_no, waiting_at, created_at, order_index)
+             VALUES ('b', 'SECOND', 'd1', '2026-12-01T05:00:00Z', '2026-12-01T05:00:00Z', 1),
+                    ('a', 'FIRST', 'd1', '2026-12-01T04:00:00Z', '2026-12-01T04:00:00Z', 0);
+             INSERT INTO dispatched_trucks (id, registration_number, gate_no, loading_at, out_at, created_at)
+             VALUES ('c', 'GONE', 'd1', '2026-12-01T04:10:00Z', '2026-12-01T04:40:00Z', '2026-12-01T04:00:00Z');",
+        )
+        .unwrap();
+        drop(old);
+        std::fs::write(
+            dir.join("gates.json"),
+            r#"{"gates":[{"id":"g","number":"d1","purpose":"truck_gate","production_dashboard_id":null,"playlist_id":null,"loading_duration_mins":45}],"assignments":{"d1":["s"]}}"#,
+        )
+        .unwrap();
+
+        let pool = init_db(&dir.to_string_lossy()).unwrap();
+
+        let login = |password: &str| {
+            crate::backend::auth::login(&pool, "dispatch@example.test", password, chrono::Duration::days(1))
+        };
+        assert!(login("old plain pass").is_ok());
+        assert!(login("wrong").is_err());
+        let stored: String = pool
+            .get()
+            .unwrap()
+            .query_row("SELECT password_hash FROM users WHERE id = 'u'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!stored.contains("old plain pass"));
+
+        let queue = crate::backend::trucks::get_active_trucks(&pool).unwrap();
+        let numbers: Vec<&str> = queue.iter().map(|t| t.registration_number.as_str()).collect();
+        assert_eq!(numbers, ["FIRST", "SECOND"]);
+        let at = |text: &str| text.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        let report = crate::backend::trucks::truck_report(
+            &pool,
+            at("2026-12-01T00:00:00Z"),
+            at("2026-12-02T00:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(report[0].registration_number, "GONE");
+        assert_eq!(report[0].total_secs(), Some(40 * 60));
+
+        let gates = crate::state::load_gate_store(&dir);
+        assert_eq!((gates.gates[0].capacity, gates.gates[0].loading_duration_mins), (2, 45));
+        assert_eq!(get_device_identity(&pool).unwrap().device_id, "main");
+        assert_eq!(std::fs::read_dir(dir.join("backups")).unwrap().count(), 2);
+
+        // The new tables work on the upgraded file.
+        let mut queue = queue;
+        queue.pop();
+        crate::backend::trucks::save_active_trucks(&pool, queue, "upgrade-test").unwrap();
+        assert_eq!(crate::backend::trucks::recent_truck_events(&pool, 5).unwrap().len(), 1);
+        drop(pool);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

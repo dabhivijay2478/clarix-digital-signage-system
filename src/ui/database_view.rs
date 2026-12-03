@@ -37,7 +37,7 @@ fn cell_text(value: &serde_json::Value) -> String {
         serde_json::Value::Null => String::new(),
         serde_json::Value::Bool(b) => {
             if *b {
-                "✓".to_string()
+                "Yes".to_string()
             } else {
                 "".to_string()
             }
@@ -90,10 +90,10 @@ impl DatabasePage {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(" Export CSV").clicked() {
+                    if ui.button("Export CSV").clicked() {
                         self.export_csv(core, toasts);
                     }
-                    if ui.button(" Backup media ZIP").clicked() {
+                    if ui.button("Back up media as ZIP").clicked() {
                         self.backup_zip(core, toasts);
                     }
                 });

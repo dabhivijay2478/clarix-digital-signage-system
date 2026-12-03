@@ -169,9 +169,9 @@ impl TeamPage {
                                     .color(theme::tokens(ui).text),
                             );
                             if member.is_developer {
-                                theme::badge(ui, "DEVELOPER", theme::tokens(ui).primary);
+                                theme::tag(ui, "Developer");
                             }
-                            theme::badge(ui, member.role.as_str(), theme::tokens(ui).amber);
+                            theme::tag(ui, member.role.as_str());
                         });
                         theme::muted(ui, &member.email);
                         theme::muted(
@@ -188,11 +188,11 @@ impl TeamPage {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let is_self = false; // deletion confirmation handled below
                         let _ = is_self;
-                        if ui.button(" Reset password").clicked() {
+                        if ui.button("Reset password").clicked() {
                             self.resetting = Some(member.id.clone());
                             self.new_password.clear();
                         }
-                        if ui.button(" Role").clicked() {
+                        if ui.button("Change role").clicked() {
                             self.editing = Some(member.id.clone());
                             self.edit_role = member.role.clone();
                             self.edit_is_dev = member.is_developer;
@@ -261,18 +261,10 @@ impl TeamPage {
                                     .strong()
                                     .color(theme::tokens(ui).text),
                             );
-                            theme::badge(
-                                ui,
-                                &format!("Code {}", invite.code),
-                                theme::tokens(ui).primary,
-                            );
-                            theme::badge(
-                                ui,
-                                role_str(invite.role.clone()),
-                                theme::tokens(ui).amber,
-                            );
+                            theme::tag(ui, &format!("Code {}", invite.code));
+                            theme::tag(ui, role_str(invite.role.clone()));
                             if invite.is_developer {
-                                theme::badge(ui, "DEVELOPER", theme::tokens(ui).primary);
+                                theme::tag(ui, "Developer");
                             }
                         });
                         theme::muted(
@@ -307,7 +299,7 @@ impl TeamPage {
                                 )),
                             }
                         }
-                        if ui.button(" Code").clicked() {
+                        if ui.button("Copy code").clicked() {
                             ui.ctx().copy_text(invite.code.clone());
                             toasts.push(Toast::new(
                                 ToastKind::Info,
@@ -354,7 +346,7 @@ impl TeamPage {
                     ui.checkbox(&mut self.edit_is_dev, "Developer access");
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Save").clicked() {
+                        if theme::primary_button(ui, "Save").clicked() {
                             match crate::backend::auth::update_team_member(
                                 core,
                                 &token,

@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension};
 use crate::{
     db::DbPool,
     models::{
-        ContentItem, ContentType, ProductionColumn, ProductionDashboard, ProductionDashboardBundle,
+        ProductionColumn, ProductionDashboard, ProductionDashboardBundle,
         ProductionDataset, ProductionDatasetSummary, ProductionImportResult, ProductionTable,
         ProductionWidget,
     },
@@ -107,37 +107,6 @@ pub fn get_production_dashboard(core: &AppCore, id: String) -> Result<Production
         .ok_or_else(|| "Production dashboard not found".to_string())
 }
 
-pub fn update_production_table_rows(
-    core: &AppCore,
-    dataset_id: String,
-    table_id: String,
-    rows: Vec<RowMap>,
-) -> Result<ProductionDataset, String> {
-    let mut dataset = query_dataset(&core.pool, &dataset_id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "Production dataset not found".to_string())?;
-    let table = dataset
-        .tables
-        .iter_mut()
-        .find(|table| table.id == table_id)
-        .ok_or_else(|| "Production table not found".to_string())?;
-    table.rows = rows;
-    table.columns = infer_columns_from_rows(&table.rows, Some(&table.columns));
-    dataset.updated_at = Utc::now();
-
-    let conn = core.pool.get().map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE production_datasets SET tables_json = ?1, updated_at = ?2 WHERE id = ?3",
-        params![
-            serde_json::to_string(&dataset.tables).unwrap_or_default(),
-            dataset.updated_at.to_rfc3339(),
-            dataset.id,
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = crate::lan::server::publish_revision(&core.pool, &core.events);
-    Ok(dataset)
-}
 
 pub fn refresh_production_dataset_from_file(
     core: &AppCore,
@@ -191,38 +160,6 @@ pub fn refresh_production_dataset_from_file(
     Ok(dataset)
 }
 
-pub fn update_production_dataset(
-    core: &AppCore,
-    dataset: ProductionDataset,
-) -> Result<ProductionDataset, String> {
-    let mut updated = dataset;
-    updated.updated_at = Utc::now();
-    let selected_exists = updated
-        .selected_table_id
-        .as_deref()
-        .map(|id| updated.tables.iter().any(|table| table.id == id))
-        .unwrap_or(false);
-    if !selected_exists {
-        updated.selected_table_id = updated.tables.first().map(|table| table.id.clone());
-    }
-    let conn = core.pool.get().map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE production_datasets
-         SET name = ?1, source_name = ?2, selected_table_id = ?3, tables_json = ?4, updated_at = ?5
-         WHERE id = ?6",
-        params![
-            &updated.name,
-            &updated.source_name,
-            &updated.selected_table_id,
-            serde_json::to_string(&updated.tables).unwrap_or_default(),
-            updated.updated_at.to_rfc3339(),
-            &updated.id,
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = crate::lan::server::publish_revision(&core.pool, &core.events);
-    Ok(updated)
-}
 
 pub fn update_production_dashboard(
     core: &AppCore,
@@ -283,53 +220,6 @@ pub fn delete_production_dataset(core: &AppCore, id: String) -> Result<(), Strin
     Ok(())
 }
 
-pub fn add_production_dashboard_to_content(
-    core: &AppCore,
-    dashboard_id: String,
-    duration_secs: u32,
-) -> Result<ContentItem, String> {
-    let bundle = query_dashboard_bundle(&core.pool, &dashboard_id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "Production dashboard not found".to_string())?;
-    let now = Utc::now();
-    let id = uuid::Uuid::new_v4().to_string();
-    let tags = vec![
-        "production-data".to_string(),
-        "dashboard".to_string(),
-        slugify(&bundle.dataset.source_name),
-    ];
-    let item = ContentItem {
-        id,
-        name: bundle.dashboard.name,
-        content_type: ContentType::WebApp,
-        file_path: None,
-        url: Some(format!("/production-data/view?id={}", bundle.dashboard.id)),
-        duration_secs,
-        tags,
-        metadata_json: serde_json::json!({
-            "kind": "production_dashboard",
-            "dashboard_id": bundle.dashboard.id,
-            "dataset_id": bundle.dataset.id,
-        }),
-        created_at: now,
-    };
-    let conn = core.pool.get().map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO content_items (id, name, content_type, file_path, url, duration_secs, tags, metadata_json, created_at)
-         VALUES (?1, ?2, 'WebApp', NULL, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            &item.id,
-            &item.name,
-            &item.url,
-            item.duration_secs,
-            serde_json::to_string(&item.tags).unwrap_or_default(),
-            serde_json::to_string(&item.metadata_json).unwrap_or_default(),
-            item.created_at.to_rfc3339(),
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(item)
-}
 
 fn delete_dashboard_content_shortcuts(
     tx: &rusqlite::Transaction<'_>,
@@ -352,28 +242,6 @@ fn delete_dashboard_content_shortcuts(
     Ok(())
 }
 
-pub fn clear_all_production_data(core: &AppCore) -> Result<(), String> {
-    let mut conn = core.pool.get().map_err(|e| e.to_string())?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-
-    let dashboard_ids: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT id FROM production_dashboards").map_err(|e| e.to_string())?;
-        let ids = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        ids
-    };
-    delete_dashboard_content_shortcuts(&tx, &dashboard_ids).map_err(|e| e.to_string())?;
-
-    tx.execute("DELETE FROM production_live_sources", []).map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM production_dashboards", []).map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM production_datasets", []).map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    let _ = crate::lan::server::publish_revision(&core.pool, &core.events);
-    Ok(())
-}
 
 pub fn query_dataset_summaries(pool: &DbPool) -> anyhow::Result<Vec<ProductionDatasetSummary>> {
     let conn = pool.get()?;

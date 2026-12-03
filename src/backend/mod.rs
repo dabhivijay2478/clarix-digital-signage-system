@@ -1,8 +1,10 @@
 pub mod analytics;
 pub mod app_config;
 pub mod auth;
+pub mod backup;
 pub mod content;
 pub mod database;
+pub mod gate_pass;
 pub mod lan;
 pub mod network;
 pub mod playlists;

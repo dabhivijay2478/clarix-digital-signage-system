@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clarix gate</title>
+<style>
+  :root { color-scheme: light dark; --line: #8885; --accent: #0a66d6; --warn: #b86e00; }
+  * { box-sizing: border-box; }
+  body { font: 16px/1.4 system-ui, sans-serif; margin: 0 auto; max-width: 520px; padding: 12px; }
+  h1 { font-size: 20px; margin: 4px 0 12px; }
+  h2 { font-size: 16px; margin: 20px 0 8px; }
+  input, select, button { font: inherit; width: 100%; padding: 11px; border-radius: 8px; border: 1px solid var(--line); }
+  input, select { margin-bottom: 8px; background: transparent; color: inherit; }
+  button { background: var(--accent); color: #fff; border: 0; font-weight: 600; }
+  button.plain { background: transparent; color: var(--accent); width: auto; padding: 6px 0; }
+  button:disabled { opacity: .45; }
+  .bar { display: flex; justify-content: space-between; align-items: center; }
+  .truck { border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin-bottom: 8px; }
+  .truck.late { border-color: var(--warn); }
+  .number { font-weight: 700; font-size: 18px; }
+  .meta { font-size: 14px; opacity: .75; margin-bottom: 6px; }
+  .late .meta { color: var(--warn); opacity: 1; }
+  #message { min-height: 22px; margin: 8px 0; font-weight: 600; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="message" role="status"></div>
+
+<form id="login" hidden>
+  <h1>Sign in</h1>
+  <input id="email" type="email" placeholder="E-mail" autocomplete="username" required>
+  <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
+  <button>Sign in</button>
+</form>
+
+<main id="app" hidden>
+  <div class="bar"><h1>Gate queue</h1><button class="plain" id="logout" type="button">Sign out</button></div>
+
+  <details>
+    <summary>Add a truck</summary>
+    <form id="add">
+      <h2>New truck</h2>
+      <input id="number" placeholder="Truck number" maxlength="20" autocapitalize="characters" required>
+      <select id="gate"></select>
+      <input id="phone" type="tel" placeholder="Driver phone (optional)" maxlength="20">
+      <input id="transporter" placeholder="Transporter (optional)" maxlength="80">
+      <input id="purpose" placeholder="Purpose (optional)" maxlength="80">
+      <button>Add truck</button>
+    </form>
+  </details>
+
+  <h2 id="count">Trucks</h2>
+  <div id="queue"></div>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem("clarix_phone_token") || "";
+let busy = false;
+let shown = "";
+
+function say(text) { $("message").textContent = text; }
+
+function show(signedIn) {
+  $("login").hidden = signedIn;
+  $("app").hidden = !signedIn;
+}
+
+function signedOut() {
+  token = "";
+  localStorage.removeItem("clarix_phone_token");
+  shown = "";
+  show(false);
+}
+
+async function call(path, body) {
+  const options = { headers: {}, cache: "no-store" };
+  if (token) options.headers.Authorization = "Bearer " + token;
+  if (body !== undefined) {
+    options.method = "POST";
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch("/phone/api/" + path, options);
+  if (response.status === 401 && path !== "login") {
+    signedOut();
+    throw new Error("Please sign in again.");
+  }
+  const text = await response.text();
+  if (!response.ok) throw new Error(text || "Request failed");
+  return text ? JSON.parse(text) : null;
+}
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function actionButton(label, truck, action) {
+  const button = element("button", "", label);
+  button.type = "button";
+  button.addEventListener("click", async () => {
+    if (!confirm(label + ": " + truck.number + "?")) return;
+    button.disabled = true;
+    await run(() => call("trucks/" + encodeURIComponent(truck.id) + "/" + action, {}), truck.number + " updated");
+  });
+  return button;
+}
+
+function render(data) {
+  // Rebuilding unchanged cards could swallow a tap on one of their buttons.
+  const snapshot = JSON.stringify(data);
+  if (snapshot === shown) return;
+  shown = snapshot;
+  const select = $("gate");
+  const chosen = select.value;
+  select.replaceChildren(...data.gates.map((gate) => {
+    const option = element("option", "", "Gate " + gate.toUpperCase());
+    option.value = gate;
+    return option;
+  }));
+  if (data.gates.includes(chosen)) select.value = chosen;
+
+  $("count").textContent = "Trucks (" + data.trucks.length + ")";
+  $("queue").replaceChildren(...data.trucks.map((truck) => {
+    const card = element("div", truck.late ? "truck late" : "truck");
+    card.append(element("div", "number", truck.number));
+    const parts = ["Gate " + (truck.gate || "-").toUpperCase(), truck.status + " " + truck.minutes + " min"];
+    if (truck.transporter) parts.push(truck.transporter);
+    card.append(element("div", "meta", parts.join(" | ")));
+    if (truck.can_loading) card.append(actionButton("Loading in", truck, "loading"));
+    if (truck.can_out) card.append(actionButton("Loading out", truck, "out"));
+    return card;
+  }));
+}
+
+async function refresh() {
+  if (!token || busy) return;
+  try {
+    render(await call("queue"));
+    if ($("message").textContent.startsWith("No connection")) say("");
+  } catch (error) {
+    say(error instanceof TypeError ? "No connection to the main PC." : error.message);
+  }
+}
+
+async function run(work, done) {
+  busy = true;
+  try {
+    await work();
+    say(done);
+  } catch (error) {
+    say(error instanceof TypeError ? "No connection to the main PC. Check the queue before trying again." : error.message);
+  }
+  busy = false;
+  shown = "";
+  await refresh();
+}
+
+$("login").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const reply = await call("login", { email: $("email").value, password: $("password").value });
+    token = reply.token;
+    localStorage.setItem("clarix_phone_token", token);
+    $("password").value = "";
+    say("");
+    show(true);
+    await refresh();
+  } catch (error) {
+    say(error instanceof TypeError ? "No connection to the main PC." : error.message);
+  }
+});
+
+$("logout").addEventListener("click", async () => {
+  try { await call("logout", {}); } catch (_) { /* signing out locally anyway */ }
+  signedOut();
+  say("");
+});
+
+$("add").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const button = form.querySelector("button");
+  button.disabled = true;
+  await run(async () => {
+    await call("trucks", {
+      number: $("number").value,
+      gate: $("gate").value,
+      driver_phone: $("phone").value,
+      transporter: $("transporter").value,
+      purpose: $("purpose").value,
+    });
+    form.reset();
+  }, "Truck added");
+  button.disabled = false;
+});
+
+show(Boolean(token));
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

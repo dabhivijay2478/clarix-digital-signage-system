@@ -20,7 +20,6 @@ pub struct ContentPage {
 
 pub struct AddDraft {
     name: String,
-    content_type: String,
     file_path: Option<String>,
     url: String,
     duration_secs: u32,
@@ -55,7 +54,7 @@ impl ContentPage {
 
         // Toolbar.
         ui.horizontal_wrapped(|ui| {
-            if theme::primary_button(ui, "+ Upload files").clicked() {
+            if theme::primary_button(ui, "Upload files").clicked() {
                 if let Some(loaded) = pick_media_files() {
                     for (path, name, content_type) in loaded {
                         self.queue_import(core, toasts, &path, name, content_type);
@@ -66,7 +65,6 @@ impl ContentPage {
             if ui.button("Add web URL").clicked() {
                 self.add_dialog = Some(AddDraft {
                     name: String::new(),
-                    content_type: "WebApp".to_string(),
                     file_path: None,
                     url: "https://".to_string(),
                     duration_secs: 15,
@@ -192,24 +190,18 @@ impl ContentPage {
         item: &ContentItem,
         width: f32,
     ) {
-        let pad = 8.0;
+        let pad = 12.0;
         let thumb_h = 116.0;
         let title_h = 40.0;
         let card_h = pad + thumb_h + 6.0 + title_h + 2.0 + 18.0 + 12.0 + 34.0 + pad;
         let (card, resp) = ui.allocate_exact_size(egui::vec2(width, card_h), egui::Sense::hover());
 
-        // Drop shadow, then the card body.
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(card.min + egui::vec2(0.0, 3.0), card.size()),
-            10.0,
-            theme::tokens(ui).shadow,
-        );
         let painter = ui.painter_at(card);
         painter.rect_filled(card, 10.0, theme::tokens(ui).card);
         painter.rect_stroke(
             card,
             10.0,
-            egui::Stroke::new(1.0, theme::tokens(ui).stroke),
+            egui::Stroke::new(1.0, theme::tokens(ui).hairline),
             egui::StrokeKind::Inside,
         );
 
@@ -218,7 +210,7 @@ impl ContentPage {
             card.min + egui::vec2(pad, pad),
             egui::vec2(width - pad * 2.0, thumb_h),
         );
-        painter.rect_filled(thumb, 6.0, theme::tokens(ui).input_bg);
+        painter.rect_filled(thumb, 6.0, theme::with_alpha(theme::tokens(ui).muted, 0.08));
         let texture = self.texture_for(ui.ctx(), item, &thumb.size());
         match &texture {
             Some(handle) => {
@@ -257,7 +249,6 @@ impl ContentPage {
             .label(
                 egui::RichText::new(fit_label(&item.name, 70))
                     .size(13.0)
-                    .strong()
                     .color(theme::tokens(ui).text),
             )
             .on_hover_text(&item.name);
@@ -282,7 +273,7 @@ impl ContentPage {
 
         // Action buttons pinned to the bottom of the card.
         let actions_rect = egui::Rect::from_min_max(
-            egui::pos2(card.left() + pad - 6.0, card.bottom() - pad - 34.0),
+            egui::pos2(card.left() + pad, card.bottom() - pad - 30.0),
             egui::pos2(card.right() - pad, card.bottom() - pad),
         );
         let mut actions = ui.new_child(
@@ -304,7 +295,6 @@ impl ContentPage {
         {
             self.add_dialog = Some(AddDraft {
                 name: item.name.clone(),
-                content_type: type_label(&item.content_type).to_string(),
                 file_path: Some(format!("::{id}", id = item.id)),
                 url: item.url.clone().unwrap_or_default(),
                 duration_secs: item.duration_secs.max(1),
@@ -465,9 +455,6 @@ impl ContentPage {
 }
 
 impl AddDraft {
-    pub fn content_name(&self) -> String {
-        self.name.clone()
-    }
 }
 
 fn pick_media_files() -> Option<Vec<(String, String, String)>> {

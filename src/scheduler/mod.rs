@@ -96,20 +96,6 @@ impl SchedulerState {
         candidates.first().map(|s| (*s).clone())
     }
 
-    /// All active slot overrides for the given screen, sorted by priority.
-    pub fn active_slots_for_screen(&self, screen_id: &str) -> Vec<ScheduleSlot> {
-        self.slots
-            .read()
-            .ok()
-            .map(|slots| {
-                slots
-                    .iter()
-                    .filter(|s| s.is_active && s.screen_ids.contains(&screen_id.to_string()))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
 }
 
 /// Convert chrono::Weekday to our app's AppWeekday enum.

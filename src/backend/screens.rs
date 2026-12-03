@@ -43,7 +43,16 @@ pub fn get_screens(pool: &DbPool) -> Result<Vec<Screen>, String> {
                     width: row.get::<_, i32>(5)? as u32,
                     height: row.get::<_, i32>(6)? as u32,
                 },
-                is_online: false,
+                is_online: row
+                    .get::<_, Option<String>>(17)?
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
+                    .map(|seen| {
+                        chrono::Utc::now()
+                            .signed_duration_since(seen.with_timezone(&chrono::Utc))
+                            .num_seconds()
+                            < 60
+                    })
+                    .unwrap_or(false),
                 brightness: row.get::<_, i32>(7)? as u8,
                 power_on: row.get(8)?,
                 orientation,
@@ -165,6 +174,7 @@ pub fn update_screen_power(core: &AppCore, id: String, on: bool) -> Result<(), S
     let conn = core.pool.get().map_err(|e| e.to_string())?;
     conn.execute("UPDATE screens SET power_on = ?1 WHERE id = ?2", params![on, id])
         .map_err(|e| e.to_string())?;
+    let _ = crate::lan::server::publish_revision(&core.pool, &core.events);
     Ok(())
 }
 
@@ -176,6 +186,7 @@ pub fn update_screen_brightness(core: &AppCore, id: String, brightness: u8) -> R
         params![brightness_val, id],
     )
     .map_err(|e| e.to_string())?;
+    let _ = crate::lan::server::publish_revision(&core.pool, &core.events);
     Ok(())
 }
 
@@ -248,10 +259,18 @@ pub fn update_screen_operating_hours(
 }
 
 pub fn force_sync_screen(core: &AppCore, id: String) -> Result<i64, String> {
-    let conn = core.pool.get().map_err(|e| e.to_string())?;
+    force_sync_screen_with(&core.pool, &core.events, &id)
+}
+
+pub fn force_sync_screen_with(
+    pool: &crate::db::DbPool,
+    events: &crate::lan::server::SyncEventBus,
+    id: &str,
+) -> Result<i64, String> {
+    let conn = pool.get().map_err(|e| e.to_string())?;
     conn.execute("UPDATE screens SET force_sync = 1 WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
-    crate::lan::server::publish_revision(&core.pool, &core.events).map_err(|e| e.to_string())
+    crate::lan::server::publish_revision(pool, events).map_err(|e| e.to_string())
 }
 
 /// Persist just the gate CSV column on a screen (used by the gate setup tab).

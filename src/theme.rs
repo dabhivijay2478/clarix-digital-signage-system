@@ -54,9 +54,9 @@ impl PlatformStyle {
     pub const fn current() -> Self {
         if cfg!(target_os = "macos") {
             Self {
-                radius: 10,
-                control_height: 32.0,
-                border_width: 0.75,
+                radius: 8,
+                control_height: 28.0,
+                border_width: 0.5,
             }
         } else if cfg!(target_os = "windows") {
             Self {
@@ -83,6 +83,9 @@ pub struct Tokens {
     pub text: Color32,
     pub muted: Color32,
     pub primary: Color32,
+    /// Solid fill for primary buttons and selected rows (white text reads on it).
+    pub primary_fill: Color32,
+    pub hairline: Color32,
     pub on_primary: Color32,
     pub green: Color32,
     pub red: Color32,
@@ -94,37 +97,41 @@ impl Tokens {
     pub const fn for_dark(dark: bool) -> Self {
         if dark {
             Self {
-                bg: Color32::from_rgb(14, 19, 29),
-                panel: Color32::from_rgb(19, 26, 39),
-                card: Color32::from_rgb(25, 34, 49),
-                card_hover: Color32::from_rgb(33, 45, 63),
-                stroke: Color32::from_rgb(51, 65, 85),
-                text: Color32::from_rgb(237, 242, 250),
-                muted: Color32::from_rgb(163, 179, 199),
-                primary: Color32::from_rgb(93, 160, 255),
-                on_primary: Color32::from_rgb(9, 23, 43),
-                green: Color32::from_rgb(78, 211, 155),
-                red: Color32::from_rgb(255, 132, 144),
-                amber: Color32::from_rgb(245, 195, 101),
-                input_bg: Color32::from_rgb(17, 24, 36),
-                shadow: Color32::from_black_alpha(35),
+                bg: Color32::from_rgb(30, 30, 32),
+                panel: Color32::from_rgb(40, 40, 43),
+                card: Color32::from_rgb(44, 44, 47),
+                card_hover: Color32::from_rgb(54, 54, 58),
+                stroke: Color32::from_rgb(62, 62, 66),
+                text: Color32::from_rgb(242, 242, 245),
+                muted: Color32::from_rgb(152, 152, 160),
+                primary: Color32::from_rgb(10, 132, 255),
+                primary_fill: Color32::from_rgb(0, 113, 227),
+                hairline: Color32::from_rgba_premultiplied(24, 24, 24, 24),
+                on_primary: Color32::WHITE,
+                green: Color32::from_rgb(48, 209, 88),
+                red: Color32::from_rgb(255, 105, 97),
+                amber: Color32::from_rgb(255, 189, 68),
+                input_bg: Color32::from_rgb(34, 34, 37),
+                shadow: Color32::from_black_alpha(60),
             }
         } else {
             Self {
-                bg: Color32::from_rgb(243, 246, 251),
-                panel: Color32::from_rgb(250, 252, 255),
+                bg: Color32::from_rgb(246, 246, 248),
+                panel: Color32::from_rgb(235, 235, 238),
                 card: Color32::WHITE,
-                card_hover: Color32::from_rgb(232, 239, 249),
-                stroke: Color32::from_rgb(209, 219, 232),
-                text: Color32::from_rgb(26, 39, 59),
-                muted: Color32::from_rgb(82, 100, 124),
-                primary: Color32::from_rgb(29, 92, 203),
+                card_hover: Color32::from_rgb(240, 240, 244),
+                stroke: Color32::from_rgb(214, 214, 220),
+                text: Color32::from_rgb(29, 29, 31),
+                muted: Color32::from_rgb(102, 102, 110),
+                primary: Color32::from_rgb(0, 102, 214),
+                primary_fill: Color32::from_rgb(0, 113, 227),
+                hairline: Color32::from_black_alpha(26),
                 on_primary: Color32::WHITE,
-                green: Color32::from_rgb(19, 116, 77),
-                red: Color32::from_rgb(185, 42, 61),
-                amber: Color32::from_rgb(141, 86, 8),
-                input_bg: Color32::from_rgb(248, 250, 253),
-                shadow: Color32::from_black_alpha(10),
+                green: Color32::from_rgb(26, 127, 55),
+                red: Color32::from_rgb(200, 38, 51),
+                amber: Color32::from_rgb(158, 96, 0),
+                input_bg: Color32::WHITE,
+                shadow: Color32::from_black_alpha(14),
             }
         }
     }
@@ -171,16 +178,16 @@ pub fn apply(ctx: &egui::Context) {
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         ctx.style_mut_of(theme, |s| {
             s.visuals = visuals(theme == egui::Theme::Dark);
-            s.spacing.item_spacing = egui::vec2(12.0, 10.0);
-            s.spacing.button_padding = egui::vec2(12.0, 7.0);
+            s.spacing.item_spacing = egui::vec2(10.0, 8.0);
+            s.spacing.button_padding = egui::vec2(12.0, 4.0);
             s.spacing.interact_size.y = p.control_height;
             s.spacing.slider_width = 220.0;
             s.spacing.text_edit_width = 220.0;
             for (k, size) in [
-                (egui::TextStyle::Body, 14.0),
-                (egui::TextStyle::Button, 14.0),
-                (egui::TextStyle::Small, 12.0),
-                (egui::TextStyle::Heading, 24.0),
+                (egui::TextStyle::Body, 13.0),
+                (egui::TextStyle::Button, 13.0),
+                (egui::TextStyle::Small, 11.0),
+                (egui::TextStyle::Heading, 22.0),
             ] {
                 s.text_styles.insert(k, egui::FontId::proportional(size));
             }
@@ -220,11 +227,11 @@ fn visuals(dark: bool) -> Visuals {
     }
     v.widgets.hovered.bg_fill = t.card_hover;
     v.widgets.hovered.weak_bg_fill = t.card_hover;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.primary);
-    v.widgets.active.bg_fill = with_alpha(t.primary, 0.18);
-    v.widgets.active.bg_stroke = Stroke::new(1.5, t.primary);
+    v.widgets.hovered.bg_stroke = Stroke::new(p.border_width, t.stroke);
+    v.widgets.active.bg_fill = t.card_hover;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, t.primary);
     v.widgets.open.bg_fill = t.card_hover;
-    v.selection.bg_fill = with_alpha(t.primary, if dark { 0.28 } else { 0.14 });
+    v.selection.bg_fill = with_alpha(t.primary, if dark { 0.35 } else { 0.22 });
     v.selection.stroke = Stroke::new(1.0, t.primary);
     v.hyperlink_color = t.primary;
     v.warn_fg_color = t.amber;
@@ -256,22 +263,22 @@ pub fn appearance_control(ui: &mut egui::Ui, pref: &mut AppearancePreference) {
 pub fn primary_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
     let t = tokens(ui);
     ui.add(
-        egui::Button::new(RichText::new(text.into()).strong().color(t.on_primary)).fill(t.primary),
+        egui::Button::new(RichText::new(text.into()).color(t.on_primary)).fill(t.primary_fill),
     )
 }
 pub fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     let t = tokens(ui);
     egui::Frame::new()
         .fill(t.card)
-        .stroke(Stroke::new(1.0, t.stroke))
-        .inner_margin(egui::Margin::same(16))
+        .stroke(Stroke::new(1.0, t.hairline))
+        .inner_margin(egui::Margin::same(14))
         .corner_radius(PlatformStyle::current().radius + 2)
         .show(ui, |ui| add(ui));
 }
 pub fn heading(ui: &mut egui::Ui, text: &str) {
     ui.label(
         RichText::new(text)
-            .size(24.0)
+            .size(22.0)
             .strong()
             .color(tokens(ui).text),
     );
@@ -289,10 +296,21 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32, label: &str) {
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
         .fill(with_alpha(color, 0.10))
-        .inner_margin(egui::Margin::symmetric(8, 4))
+        .inner_margin(egui::Margin::symmetric(7, 2))
         .corner_radius(5.0)
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(12.0).strong().color(color));
+            ui.label(RichText::new(text).size(11.0).color(color));
+        });
+}
+/// Neutral metadata tag (counts, roles, settings) — no semantic colour.
+pub fn tag(ui: &mut egui::Ui, text: &str) {
+    let t = tokens(ui);
+    egui::Frame::new()
+        .fill(with_alpha(t.muted, 0.12))
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .corner_radius(5.0)
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).color(t.muted));
         });
 }
 pub fn format_bytes(bytes: u64) -> String {

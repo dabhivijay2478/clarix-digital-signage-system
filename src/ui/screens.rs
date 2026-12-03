@@ -41,6 +41,9 @@ pub struct DisplayDraft {
     gate_text: String,
     production_dashboard_id: Option<String>,
     default_content_id: Option<String>,
+    power_on: bool,
+    brightness: u8,
+    fullscreen: bool,
     open: bool,
 }
 
@@ -105,7 +108,7 @@ impl ScreensPage {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.gate_tab
                     && ui
-                        .button(egui::RichText::new("+ Add screen").strong())
+                        .button(egui::RichText::new("New screen"))
                         .clicked()
                 {
                     self.screen_editor = Some(ScreenDraft::new());
@@ -173,12 +176,12 @@ impl ScreensPage {
             let status_color = if screen.is_online {
                 theme::tokens(ui).green
             } else {
-                theme::tokens(ui).red
+                theme::with_alpha(theme::tokens(ui).muted, 0.7)
             };
             let status_text = if screen.is_online {
-                "online"
+                "Online"
             } else {
-                "offline"
+                "Offline"
             };
             theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -186,12 +189,12 @@ impl ScreensPage {
                     let (chip, _) =
                         ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
                     ui.painter()
-                        .rect_filled(chip, 10.0, theme::with_alpha(status_color, 0.16));
+                        .rect_filled(chip, 8.0, theme::with_alpha(theme::tokens(ui).muted, 0.12));
                     super::icons::paint(
                         ui.painter(),
-                        chip.shrink(10.0),
+                        chip.shrink(11.0),
                         super::icons::Icon::Screen,
-                        status_color,
+                        theme::tokens(ui).muted,
                     );
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
@@ -202,9 +205,9 @@ impl ScreensPage {
                                     .strong()
                                     .color(theme::tokens(ui).text),
                             );
-                            theme::badge(ui, status_text, status_color);
+                            theme::status_dot(ui, status_color, status_text);
                             if screen.is_fullscreen {
-                                theme::badge(ui, "fullscreen", theme::tokens(ui).primary);
+                                theme::muted(ui, "Fullscreen");
                             }
                         });
                         theme::muted(
@@ -253,7 +256,7 @@ impl ScreensPage {
                             }
                         });
 
-                        if ui.button(" Sync").clicked() {
+                        if ui.button("Sync").clicked() {
                             match crate::backend::screens::force_sync_screen(
                                 core,
                                 screen.id.clone(),
@@ -426,6 +429,19 @@ impl ScreensPage {
                         self.persist_gates(core, toasts);
                     }
 
+                    ui.label(egui::RichText::new("Trucks at once:").color(theme::tokens(ui).muted));
+                    let mut capacity = gate.capacity;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut capacity)
+                                .range(1..=crate::state::MAX_GATE_CAPACITY),
+                        )
+                        .changed()
+                    {
+                        self.gates.gates[index].capacity = capacity;
+                        self.persist_gates(core, toasts);
+                    }
+
                     ui.label(egui::RichText::new("Display:").color(theme::tokens(ui).muted));
                     gew_combo(ui, format!("purpose-{}", gate.id), 170.0, &purpose, |ui| {
                         for option in ["playlist", "truck_gate", "production_dashboard"] {
@@ -593,6 +609,9 @@ impl ScreensPage {
             gate_text: crate::state::parse_screen_gates(screen.gate.as_deref()).join(", "),
             production_dashboard_id: screen.production_dashboard_id.clone(),
             default_content_id: screen.default_content_id.clone(),
+            power_on: screen.power_on,
+            brightness: screen.brightness,
+            fullscreen: screen.is_fullscreen,
             open: true,
         });
     }
@@ -672,9 +691,18 @@ impl ScreensPage {
                         }
                     });
                 });
+                ui.add_space(6.0);
+                ui.checkbox(&mut draft.power_on, "Display powered on");
+                ui.checkbox(&mut draft.fullscreen, "Fullscreen player");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Brightness:");
+                    let mut level = draft.brightness as u32;
+                    ui.add(egui::Slider::new(&mut level, 0..=100).suffix("%"));
+                    draft.brightness = level as u8;
+                });
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Save").clicked() {
+                    if theme::primary_button(ui, "Save").clicked() {
                         let gate_csv = if draft.purpose == "truck_gate" {
                             let gates: Vec<String> = draft
                                 .gate_text
@@ -694,7 +722,28 @@ impl ScreensPage {
                             gate_csv,
                             draft.production_dashboard_id.clone(),
                             draft.default_content_id.clone(),
-                        ) {
+                        )
+                        .and_then(|_| {
+                            crate::backend::screens::update_screen_power(
+                                core,
+                                draft.screen_id.clone(),
+                                draft.power_on,
+                            )
+                        })
+                        .and_then(|_| {
+                            crate::backend::screens::update_screen_brightness(
+                                core,
+                                draft.screen_id.clone(),
+                                draft.brightness,
+                            )
+                        })
+                        .and_then(|_| {
+                            crate::backend::screens::update_screen_fullscreen(
+                                core,
+                                draft.screen_id.clone(),
+                                draft.fullscreen,
+                            )
+                        }) {
                             Ok(()) => {
                                 toasts
                                     .push(Toast::new(ToastKind::Success, "Display options saved."));
@@ -753,7 +802,7 @@ impl ScreensPage {
                 }
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Save").clicked() {
+                    if theme::primary_button(ui, "Save").clicked() {
                         let mut hours = OperatingHours {
                             blank_when_not_in_use: draft.blank_when_not_in_use,
                             days: Default::default(),
@@ -824,72 +873,84 @@ impl ScreensPage {
             .open(&mut open)
             .resizable(false)
             .show(ui.ctx(), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Name: ");
-                    egui::TextEdit::singleline(&mut draft.name)
-                        .hint_text("Reception LED")
-                        .desired_width(260.0)
-                        .show(ui);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Location: ");
-                    egui::TextEdit::singleline(&mut draft.location)
-                        .desired_width(260.0)
-                        .show(ui);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("IP (optional): ");
-                    egui::TextEdit::singleline(&mut draft.ip)
-                        .hint_text("192.168.1.10")
-                        .desired_width(260.0)
-                        .show(ui);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Orientation: ");
-                    let current = orientation_label(&draft.orientation);
-                    gew_combo(ui, "screen-orientation".to_string(), 160.0, current, |ui| {
-                        for (label, value) in [
-                            ("Landscape", Orientation::Landscape),
-                            ("Portrait", Orientation::Portrait),
-                            ("LandscapeFlipped", Orientation::LandscapeFlipped),
-                            ("PortraitFlipped", Orientation::PortraitFlipped),
-                        ] {
-                            if ui.selectable_label(false, label).clicked() {
-                                draft.orientation = value;
-                            }
-                        }
-                    });
-                    ui.label("Resolution: ");
-                    egui::TextEdit::singleline(&mut draft.width)
-                        .desired_width(70.0)
-                        .show(ui);
-                    ui.label("×");
-                    egui::TextEdit::singleline(&mut draft.height)
-                        .desired_width(70.0)
-                        .show(ui);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Playlist: ");
-                    gew_combo(
-                        ui,
-                        "screen-playlist".to_string(),
-                        240.0,
-                        &current_playlist,
-                        |ui| {
-                            if ui.selectable_label(false, "None").clicked() {
-                                draft.playlist_id = None;
-                            }
-                            for playlist in &playlists {
-                                if ui.selectable_label(false, playlist.name.clone()).clicked() {
-                                    draft.playlist_id = Some(playlist.id.clone());
+                ui.add_space(4.0);
+                egui::Grid::new("screen-editor-form")
+                    .num_columns(2)
+                    .spacing([12.0, 10.0])
+                    .min_col_width(90.0)
+                    .show(ui, |ui| {
+                        super::layout::form_label(ui, "Name");
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .hint_text("Reception LED")
+                            .desired_width(280.0)
+                            .show(ui);
+                        ui.end_row();
+
+                        super::layout::form_label(ui, "Location");
+                        egui::TextEdit::singleline(&mut draft.location)
+                            .hint_text("Main lobby")
+                            .desired_width(280.0)
+                            .show(ui);
+                        ui.end_row();
+
+                        super::layout::form_label(ui, "IP address");
+                        egui::TextEdit::singleline(&mut draft.ip)
+                            .hint_text("Optional, e.g. 192.168.1.10")
+                            .desired_width(280.0)
+                            .show(ui);
+                        ui.end_row();
+
+                        super::layout::form_label(ui, "Orientation");
+                        let current = orientation_label(&draft.orientation);
+                        gew_combo(ui, "screen-orientation".to_string(), 280.0, current, |ui| {
+                            for (label, value) in [
+                                ("Landscape", Orientation::Landscape),
+                                ("Portrait", Orientation::Portrait),
+                                ("LandscapeFlipped", Orientation::LandscapeFlipped),
+                                ("PortraitFlipped", Orientation::PortraitFlipped),
+                            ] {
+                                if ui.selectable_label(false, label).clicked() {
+                                    draft.orientation = value;
                                 }
                             }
-                        },
-                    );
-                });
+                        });
+                        ui.end_row();
+
+                        super::layout::form_label(ui, "Resolution");
+                        ui.horizontal(|ui| {
+                            egui::TextEdit::singleline(&mut draft.width)
+                                .desired_width(80.0)
+                                .show(ui);
+                            ui.label(egui::RichText::new("by").color(theme::tokens(ui).muted));
+                            egui::TextEdit::singleline(&mut draft.height)
+                                .desired_width(80.0)
+                                .show(ui);
+                            ui.label(egui::RichText::new("px").color(theme::tokens(ui).muted));
+                        });
+                        ui.end_row();
+
+                        super::layout::form_label(ui, "Playlist");
+                        gew_combo(
+                            ui,
+                            "screen-playlist".to_string(),
+                            280.0,
+                            &current_playlist,
+                            |ui| {
+                                if ui.selectable_label(false, "None").clicked() {
+                                    draft.playlist_id = None;
+                                }
+                                for playlist in &playlists {
+                                    if ui.selectable_label(false, playlist.name.clone()).clicked() {
+                                        draft.playlist_id = Some(playlist.id.clone());
+                                    }
+                                }
+                            },
+                        );
+                        ui.end_row();
+                    });
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Save").clicked() {
+                    if theme::primary_button(ui, "Save").clicked() {
                         let width: i32 = draft.width.trim().parse().unwrap_or(1920);
                         let height: i32 = draft.height.trim().parse().unwrap_or(1080);
                         let orientation = orientation_label(&draft.orientation);

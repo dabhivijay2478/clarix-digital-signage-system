@@ -48,6 +48,8 @@ The player sends an outbound heartbeat every 15 seconds. It does not require an 
 
 ## Browser Player
 
+> **`/player` in the native app is a truck gate board only.** It pairs with a code, then shows truck queues and calls for its screen. The signage playback, playlists and offline behaviour described here for `/player` belonged to the earlier Tauri build and are not available in a browser; use a packaged player for content.
+
 Open `http://<controller-ip>:7420/player` from a browser on the same Wi-Fi. Browser playback is connected-only and reads from the controller. It does not cache a full offline signage revision.
 
 ## Troubleshooting

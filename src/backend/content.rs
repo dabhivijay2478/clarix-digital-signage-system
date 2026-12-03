@@ -189,16 +189,6 @@ pub enum ImportError {
     None,
 }
 
-pub fn save_local_content_file(
-    core: &AppCore,
-    filename: String,
-    bytes: Vec<u8>,
-) -> Result<String, String> {
-    let base_dir = content_base_dir(core)?;
-    let file_path = local_content_path(&base_dir, &filename)?;
-    fs::write(&file_path, &bytes).map_err(|e| e.to_string())?;
-    Ok(file_path.to_string_lossy().to_string())
-}
 
 pub fn get_content_storage(core: &AppCore) -> Result<ContentStorageInfo, String> {
     let base_dir = content_base_dir(core)?;

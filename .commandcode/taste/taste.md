@@ -1,5 +1,5 @@
 # Package Manager
-- Use bun instead of npm/pnpm for this project. Confidence: 0.65
+- Legacy: the web frontend is gone; use cargo for the Rust app (bun only applies to tizen/ tooling). Confidence: 0.65
 
 # UI/UX
 - For gate-screen assignment: assign gates from the screen side (when adding/editing screens) rather than from the gate table. Confidence: 0.70
@@ -15,4 +15,4 @@
 - Only the env-configured Developer can edit member roles, reset passwords, and delete team members. Confidence: 0.70
 
 # Database
-- Store passwords in plaintext (not hashed) for easier debugging. Confidence: 0.70
+- Passwords are stored as salted SHA-256 hashes (`sha256$salt$hex`); legacy plaintext values are upgraded on next login.

@@ -88,7 +88,9 @@ pub type LanDiscoveryState = Arc<Mutex<LanDiscovery>>;
 
 const SERVICE_TYPE: &str = "_mgenterprise._tcp.local.";
 
+pub mod phone;
 pub mod server;
+pub mod truck_feed;
 
 /// Manages local-network controller discovery using mDNS (Bonjour-compatible).
 pub struct LanDiscovery {

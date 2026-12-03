@@ -87,6 +87,15 @@ fn fixture(populated: bool) -> Arc<AppCore> {
         for i in 0..8 {
             conn.execute("INSERT INTO active_trucks(id,registration_number,gate_no,waiting_at,created_at,order_index) VALUES(?1,?2,?3,?4,?4,?5)",rusqlite::params![format!("truck-{i}"),format!("MH 12 AB {}",4810+i),format!("d{}",i%2+1),now,i]).unwrap();
         }
+        conn.execute("UPDATE active_trucks SET waiting_at=?1 WHERE id='truck-0'",[(chrono::Utc::now() - chrono::Duration::minutes(90)).to_rfc3339()]).unwrap();
+        for i in 0..4 {
+            conn.execute("INSERT INTO truck_details(truck_id,transporter,purpose) VALUES(?1,?2,'Loading')",rusqlite::params![format!("done-{i}"),["Shree Roadlines","Patel Logistics"][i%2]]).unwrap();
+        }
+        for i in 0..6i64 {
+            let ago = |mins: i64| (chrono::Utc::now() - chrono::Duration::minutes(mins)).to_rfc3339();
+            conn.execute("INSERT INTO dispatched_trucks(id,registration_number,gate_no,created_at,loading_at,out_at) VALUES(?1,?2,?3,?4,?5,?6)",rusqlite::params![format!("done-{i}"),format!("GJ 05 AB {}",7100+i),format!("d{}",i%2+1),ago(70+i*3),ago(35+i),ago(i)]).unwrap();
+            conn.execute("INSERT INTO truck_events(truck_id,registration_number,gate_no,action,actor,at) VALUES(?1,?2,'d1','Waiting to Loading in','alex@example.test',?3)",rusqlite::params![format!("done-{i}"),format!("GJ 05 AB {}",7100+i),ago(35+i)]).unwrap();
+        }
         for (i, event) in ["Impression", "Play", "Complete", "Skip"]
             .iter()
             .enumerate()
@@ -143,6 +152,13 @@ fn app(core: Arc<AppCore>) -> ClarixApp {
         last_identity_fetch: Instant::now(),
         appearance: theme::AppearancePreference::Dark,
         navigation_open: false,
+        sidebar_hidden: false,
+        back_stack: Vec::new(),
+        forward_stack: Vec::new(),
+        nav_filter: String::new(),
+        nav_counts: Default::default(),
+        last_counts_fetch: Instant::now() - std::time::Duration::from_secs(60),
+        announced_waits: Default::default(),
         login: Default::default(),
         dashboard: Default::default(),
         screens: Default::default(),
@@ -245,6 +261,10 @@ pub(super) fn run() {
         scenes.retain(|(_, _, scene, _)| *scene >= 14);
     }
     let args: Vec<_> = std::env::args().collect();
+    // --quick: one theme-pair at 1280x800 @1x only, for fast design iteration.
+    if args.iter().any(|arg| arg == "--quick") {
+        scenes.retain(|(_, size, _, scale)| *size == (1280.0, 800.0) && *scale == 1.0);
+    }
     if let Some(filter) = args
         .windows(2)
         .find(|w| w[0] == "--only")
@@ -464,11 +484,13 @@ mod interactions {
         let core = fixture(true);
         let path = core.config_dir.clone();
         for (page, button, title) in [
-            (Page::Screens, "+ Add screen", "Add screen"),
+            (Page::Screens, "New screen", "Add screen"),
             (Page::Content, "Add web URL", "Add web content"),
-            (Page::Playlists, "+ New playlist", "New playlist"),
-            (Page::Schedule, "+ Add Schedule Slot", "New Schedule Slot"),
-            (Page::Trucks, "+ Add Truck", "Add new truck"),
+            (Page::Playlists, "Add playlist", "New playlist"),
+            (Page::Schedule, "New slot", "New Schedule Slot"),
+            (Page::Trucks, "Add truck", "Add new truck"),
+            (Page::Trucks, "Report", "Average waiting"),
+            (Page::Trucks, "Activity", "Latest 200 changes"),
         ] {
             let ctx = egui::Context::default();
             theme::apply(&ctx);

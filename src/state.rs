@@ -99,6 +99,16 @@ pub struct GateConfig {
     pub production_dashboard_id: Option<String>,
     pub playlist_id: Option<String>,
     pub loading_duration_mins: u32,
+    /// How many trucks at the front of this gate's queue may move at once.
+    #[serde(default = "default_gate_capacity")]
+    pub capacity: u32,
+}
+
+pub const DEFAULT_GATE_CAPACITY: u32 = 2;
+pub const MAX_GATE_CAPACITY: u32 = 10;
+
+fn default_gate_capacity() -> u32 {
+    DEFAULT_GATE_CAPACITY
 }
 
 impl Default for GateConfig {
@@ -110,6 +120,7 @@ impl Default for GateConfig {
             production_dashboard_id: None,
             playlist_id: None,
             loading_duration_mins: 30,
+            capacity: DEFAULT_GATE_CAPACITY,
         }
     }
 }

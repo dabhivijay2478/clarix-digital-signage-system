@@ -107,8 +107,7 @@
 
   function loadControllerPlayer(target) {
     var xhr = new XMLHttpRequest();
-    var requestUrl = controllerOrigin() + "/api/proxy?url=" + encodeURIComponent(target);
-    xhr.open("GET", requestUrl, true);
+    xhr.open("GET", target, true);
     xhr.timeout = 8000;
     xhr.onload = function () {
       if (xhr.status < 200 || xhr.status >= 300) {
@@ -118,7 +117,7 @@
       showPlayerFrame(target, xhr.responseText);
     };
     xhr.onerror = function () {
-      showOffline("Controller player page could not load through the controller proxy.");
+      showOffline("Controller player page could not load from the controller.");
     };
     xhr.ontimeout = function () {
       showOffline("Controller player page timed out.");

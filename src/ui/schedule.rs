@@ -123,7 +123,7 @@ impl SchedulePage {
         ui.add_space(10.0);
 
         ui.horizontal_wrapped(|ui| {
-            if theme::primary_button(ui, "+ Add Schedule Slot").clicked() {
+            if theme::primary_button(ui, "New slot").clicked() {
                 self.draft = AddDraft::default();
                 // Preselect the first screen for convenience.
                 self.draft.selected_screens =
@@ -133,11 +133,7 @@ impl SchedulePage {
                 }
                 self.show_add = true;
             }
-            theme::badge(
-                ui,
-                &format!("{} active slots", self.slots.len()),
-                theme::tokens(ui).primary,
-            );
+            theme::tag(ui, &format!("{} active {}", self.slots.len(), if self.slots.len() == 1 { "slot" } else { "slots" }));
         });
         ui.add_space(6.0);
 
@@ -177,9 +173,8 @@ impl SchedulePage {
                             slot.start_time.format("%H:%M"),
                             end.format("%H:%M")
                         ))
-                        .size(16.0)
-                        .strong()
-                        .color(theme::tokens(ui).primary),
+                        .size(15.0)
+                        .color(theme::tokens(ui).text),
                     );
                     ui.label(
                         egui::RichText::new(&slot.name)
@@ -187,13 +182,9 @@ impl SchedulePage {
                             .strong()
                             .color(theme::tokens(ui).text),
                     );
-                    theme::badge(
-                        ui,
-                        &format!("Priority {}", slot.priority),
-                        theme::tokens(ui).amber,
-                    );
+                    theme::tag(ui, &format!("Priority {}", slot.priority));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(" Delete").clicked() {
+                        if ui.button("Delete").clicked() {
                             match crate::backend::schedule::delete_schedule_slot(
                                 core,
                                 slot.id.clone(),
